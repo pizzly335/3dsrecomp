@@ -547,6 +547,10 @@ bool soft_draw(const DrawState &d) {
     return false;
 }
 id<MTLTexture> soft_dep;
+// costs of the extra passes, logged every 30 s by metal_poll ("[gpu] extras")
+struct {
+    u64 soft_splits = 0, stored_ms_passes = 0, magic_passes = 0, shadow_blurs = 0, bloom_curves = 0;
+} xstats;
 // with memoryless MSAA targets a pass can't be resumed: a pass with soft particles draws into these stored ones
 id<MTLTexture> soft_ms[2];
 id<MTLTexture> soft_ms_for(id<MTLTexture> like, int i) {
@@ -2235,6 +2239,7 @@ id<MTLTexture> blur_surface(id<MTLTexture> src, id<MTLCommandBuffer> cb) {
     d.storageMode = MTLStorageModePrivate;
     d.usage = MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite;
     id<MTLTexture> mid = [dev newTextureWithDescriptor:d], out = [dev newTextureWithDescriptor:d];
+    xstats.shadow_blurs++;
     id<MTLComputeCommandEncoder> ce = [cb computeCommandEncoder];
     label(ce, "soft shadow");
     [ce setComputePipelineState:k_shadow_blur];
@@ -2292,6 +2297,7 @@ id<MTLTexture> bloom_surface(id<MTLTexture> src, id<MTLCommandBuffer> cb) {
     d.storageMode = MTLStorageModePrivate;
     d.usage = MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite;
     id<MTLTexture> out = [dev newTextureWithDescriptor:d];
+    xstats.bloom_curves++;
     id<MTLComputeCommandEncoder> ce = [cb computeCommandEncoder];
     label(ce, "modern bloom");
     [ce setComputePipelineState:k_bloom_curve];
@@ -2402,6 +2408,7 @@ void magic_glow(const std::vector<MagicDraw> &draws, GRT &col, GRT &dep, const R
     }
     [re endEncoding];
     if (!drawn) return;
+    xstats.magic_passes++;
     // 2. a quarter, blurred
     id<MTLComputeCommandEncoder> ce = [cb computeCommandEncoder];
     label(ce, "magic glow: blur");
@@ -2735,7 +2742,8 @@ void metal_flush(const RTConfig &rt, const MBatch &mb) {
         }
         id<MTLRenderCommandEncoder> re = [cb renderCommandEncoderWithDescriptor:rp];
         label(re, "draw %08x %ux%u (%zu runs of draws)", rt.color_addr, rt.w, rt.h, mb.segs.size());
-        bool soft_fresh = false;
+        bool soft_fresh = false, soft_taken = false;
+        if (soft_stored) xstats.stored_ms_passes++;
         DrawState soft_ds;
         auto soft_snapshot = [&] {
             [re endEncoding];
@@ -2830,7 +2838,13 @@ void metal_flush(const RTConfig &rt, const MBatch &mb) {
             const bool soft = soft_ok && soft_draw(ds);
             const u8 fx = fx_draw(ds);
             const bool a2c = a2c_draw(ds);
-            if (soft && !soft_fresh) soft_snapshot();
+            // (one depth copy per pass: each copy pauses the pass, storing and reloading its multisampled
+            // targets; later particles use it even if more depth was drawn since)
+            if (soft && !soft_fresh && !soft_taken) {
+                soft_snapshot();
+                soft_taken = true;
+                xstats.soft_splits++;
+            }
             if (soft || fx || a2c) {
                 soft_ds = ds;
                 soft_ds.soft = soft;
@@ -3029,6 +3043,18 @@ void metal_flush(const RTConfig &rt, const MBatch &mb) {
 
 void metal_poll() {
     if (!active) return;
+    {
+        static double last_x = now_ms();
+        if (now_ms() - last_x >= 30000) {
+            last_x = now_ms();
+            LOG("[gpu] extras/30s: soft-particle depth copies %llu, passes on stored MSAA %llu, magic glow %llu, "
+                "shadow blurs %llu, glow curves %llu; GPU busy %.0f%% (scale %u)\n",
+                (unsigned long long)xstats.soft_splits, (unsigned long long)xstats.stored_ms_passes,
+                (unsigned long long)xstats.magic_passes, (unsigned long long)xstats.shadow_blurs,
+                (unsigned long long)xstats.bloom_curves, busy_frac * 100.0, S);
+            xstats = {};
+        }
+    }
     {
         static double last = now_ms();
         const double t = now_ms();
