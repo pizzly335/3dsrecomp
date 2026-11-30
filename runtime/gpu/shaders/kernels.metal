@@ -241,3 +241,66 @@ fragment float4 k_ao_mul(RVOut in [[stage_in]], texture2d<float, access::read> a
     const float v = a.read(uint2(in.pos.xy)).r;
     return float4(v, v, v, 1.0);
 }
+
+// ---------------------------------------------------------------- magic glow (metal.mm magic_glow)
+// The spell draws (DrawState::fx 3) are drawn again into an emissive target (premultiplied); it is reduced to a
+// quarter, blurred, and added onto the frame with sparkles where it glows.
+kernel void k_mg_down(texture2d<float, access::sample> e [[texture(0)]], texture2d<float, access::write> o [[texture(1)]],
+                      uint2 gid [[thread_position_in_grid]]) {
+    if (gid.x >= o.get_width() || gid.y >= o.get_height()) return;
+    constexpr sampler s(filter::linear, address::clamp_to_edge);
+    const float2 d = 1.0 / float2(e.get_width(), e.get_height());
+    const float2 uv = (float2(gid) + 0.5) / float2(o.get_width(), o.get_height());
+    const float4 c = e.sample(s, uv + float2(-1.0, -1.0) * d) + e.sample(s, uv + float2(1.0, -1.0) * d) +
+                     e.sample(s, uv + float2(-1.0, 1.0) * d) + e.sample(s, uv + float2(1.0, 1.0) * d);
+    o.write(c * 0.25, gid);
+}
+kernel void k_mg_blur(texture2d<float, access::read> i [[texture(0)]], texture2d<float, access::write> o [[texture(1)]],
+                      constant int2 &dir [[buffer(0)]], uint2 gid [[thread_position_in_grid]]) {
+    const int W = int(o.get_width()), H = int(o.get_height());
+    if (int(gid.x) >= W || int(gid.y) >= H) return;
+    float4 s = float4(0.0);
+    float w = 0.0;
+    for (int k = -14; k <= 14; k++) {
+        const float g = exp(-float(k * k) / (2.0 * 6.0 * 6.0));
+        const int2 q = clamp(int2(gid) + dir * k, int2(0), int2(W - 1, H - 1));
+        s += i.read(uint2(q)) * g;
+        w += g;
+    }
+    o.write(s / w, gid);
+}
+inline float mg_h(float2 p) { return fract(sin(dot(p, float2(127.1, 311.7))) * 43758.5453); }
+// p: x time (s), yz up on screen (target coordinates), w strength; p2: x internal scale
+fragment float4 k_mg_comp(RVOut in [[stage_in]], texture2d<float, access::sample> g [[texture(0)]],
+                          constant float4 &p [[buffer(0)]], constant float4 &p2 [[buffer(1)]]) {
+    constexpr sampler s(filter::linear, address::clamp_to_edge);
+    const float2 uv = in.pos.xy / (float2(g.get_width(), g.get_height()) * 4.0);
+    const float4 gl = g.sample(s, uv);
+    const float3 hue = gl.rgb / max(gl.a, 1e-3);
+    // soft saturation: thin glow adds about half its colour, piled-up ribbons no more than 0.4
+    float3 col = (1.0 - exp(-gl.rgb * 1.4)) * 0.4 * p.w;
+    // sparkles: rising motes, twinkling, where the glow is
+    const float T = p.x; const float2 up = p.yz, sd = float2(-up.y, up.x);
+    const float2 q0 = in.pos.xy / p2.x;
+    float sp = 0.0;
+    for (int L = 0; L < 3; L++) {
+        const float cs = L == 0 ? 5.0 : L == 1 ? 9.0 : 16.0, spd = L == 0 ? 18.0 : L == 1 ? 30.0 : 45.0;
+        const float2 q = float2(dot(q0, sd), dot(q0, up) - T * spd) / cs;
+        const float2 ci = floor(q), f = q - ci;
+        const float r = mg_h(ci + float2(31.0 * float(L), 5.0));
+        if (r < (L == 0 ? 0.40 : L == 1 ? 0.30 : 0.20)) {
+            const float2 d = (f - (float2(mg_h(ci + 2.1), mg_h(ci + 8.3)) * 0.5 + 0.25)) * cs;
+            const float life = fract(T * (0.7 + 1.1 * mg_h(ci + 3.7)) + r * 7.0);
+            const float tw = sin(life * 3.14159);
+            const float sz = (L == 0 ? 0.5 : L == 1 ? 0.75 : 1.1) * (0.6 + 0.6 * tw);
+            const float core = exp(-dot(d, d) / (sz * sz));
+            const float flare = L == 2 ? exp(-abs(d.x) * 1.6 / sz - d.y * d.y / (0.05 * sz * sz)) +
+                                             exp(-abs(d.y) * 1.6 / sz - d.x * d.x / (0.05 * sz * sz))
+                                       : 0.0;
+            sp = max(sp, (core + 0.5 * flare) * tw * tw);
+        }
+    }
+    sp = saturate(sp) * smoothstep(0.01, 0.12, gl.a) * p.w;
+    col += sp * mix(hue, float3(1.0, 0.97, 0.88), 0.55) * 1.8;
+    return float4(col, 0.0);
+}

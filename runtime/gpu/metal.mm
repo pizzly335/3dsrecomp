@@ -177,6 +177,8 @@ constexpr u32 kDefaultMSAA = 4, kDefaultAniso = 16;
 std::atomic<u32> want_scale{0};  // scale change requested by set_scale(), applied by the GX thread
 id<MTLRenderPipelineState> p_rcolor, p_rdepth;  // restore a multisampled target from its resolved copy
 id<MTLComputePipelineState> k_ao, k_ao_blur;
+id<MTLComputePipelineState> k_mg_down, k_mg_blur;  // magic glow
+id<MTLRenderPipelineState> p_mg_comp;
 id<MTLComputePipelineState> k_sm_acc, k_sm_proj, k_sm_borrow, k_sm_refine;  // model smoothing (shaders/smooth.metal)
 id<MTLRenderPipelineState> p_ao_mul;  // multiplies a target's colour by the AO
 id<MTLDepthStencilState> dss_off, dss_rdepth;
@@ -510,13 +512,18 @@ bool listed_texture(const TexEntry *e, const char *file) {
     return k.second;
 }
 bool soft_texture(const TexEntry *e) { return listed_texture(e, "soft_particles.txt"); }
-// the procedural sand haze (fsgen.cpp, DrawState::fx 1): draws whose first texture is listed in procedural_sand.txt.
-// GPU_SAND=0 turns it off.
-bool sand_draw(const DrawState &d) {
-    static const char *e = getenv("GPU_SAND");
-    if (e && !atoi(e)) return false;
-    return d.need_shade && d.need_tex[0] && !d.tex[0].null_tex && !d.tex[0].surf && d.tex[0].type == 0 &&
-           listed_texture(d.tex[0].face[0], "procedural_sand.txt");
+// procedural effect variants (fsgen.cpp, DrawState::fx) for draws whose first texture is listed:
+// 1 the sand haze (procedural_sand.txt, GPU_SAND=0 off), 2 magic runes (procedural_magic.txt, GPU_MAGIC=0 off)
+u8 fx_draw(const DrawState &d) {
+    if (!d.need_shade || !d.need_tex[0] || d.tex[0].null_tex || d.tex[0].surf || d.tex[0].type != 0) return 0;
+    auto on = [](const char *env) {
+        const char *e = getenv(env);
+        return !e || atoi(e) != 0;
+    };
+    static const bool sand_on = on("GPU_SAND"), magic_on = on("GPU_MAGIC");
+    if (sand_on && listed_texture(d.tex[0].face[0], "procedural_sand.txt")) return 1;
+    if (magic_on && listed_texture(d.tex[0].face[0], "procedural_magic.txt")) return 2;
+    return 0;
 }
 bool soft_draw(const DrawState &d) {
     // (lit draws are parts of models: hair, cloth, wings; sprites are unlit)
@@ -1237,6 +1244,15 @@ id<MTLRenderPipelineState> build_pipeline(const DrawState &ds) {
         pd.depthAttachmentPixelFormat = MTLPixelFormatDepth32Float_Stencil8;
         pd.stencilAttachmentPixelFormat = MTLPixelFormatDepth32Float_Stencil8;
         pd.rasterSampleCount = MS;
+        if (ds.fx == 3) {  // the magic glow's emissive pass (magic_glow): single-sample, premultiplied, added up
+            pd.rasterSampleCount = 1;
+            MTLRenderPipelineColorAttachmentDescriptor *ca = pd.colorAttachments[0];
+            ca.writeMask = MTLColorWriteMaskAll;
+            ca.blendingEnabled = YES;
+            ca.rgbBlendOperation = ca.alphaBlendOperation = MTLBlendOperationAdd;
+            ca.sourceRGBBlendFactor = ca.sourceAlphaBlendFactor = MTLBlendFactorOne;
+            ca.destinationRGBBlendFactor = ca.destinationAlphaBlendFactor = MTLBlendFactorOne;
+        }
         id<MTLRenderPipelineState> ps = [dev newRenderPipelineStateWithDescriptor:pd error:&err];
         if (!ps) LOG("gpu metal: pipeline creation failed: %s\n", err.localizedDescription.UTF8String);
         const double dt = now_ms() - t0;
@@ -1939,6 +1955,22 @@ bool metal_init() {
             p_ao_mul = [dev newRenderPipelineStateWithDescriptor:pd error:&err];
         }
         if (!k_ao || !k_ao_blur || !p_ao_mul) LOG("gpu metal: ambient occlusion unavailable\n");
+        k_mg_down = [dev newComputePipelineStateWithFunction:[lib newFunctionWithName:@"k_mg_down"] error:&err];
+        k_mg_blur = [dev newComputePipelineStateWithFunction:[lib newFunctionWithName:@"k_mg_blur"] error:&err];
+        {
+            MTLRenderPipelineDescriptor *pd = [MTLRenderPipelineDescriptor new];
+            pd.vertexFunction = [lib newFunctionWithName:@"k_full"];
+            pd.fragmentFunction = [lib newFunctionWithName:@"k_mg_comp"];
+            MTLRenderPipelineColorAttachmentDescriptor *ca = pd.colorAttachments[0];
+            ca.pixelFormat = MTLPixelFormatRGBA8Unorm;
+            ca.blendingEnabled = YES;  // added, alpha kept
+            ca.sourceRGBBlendFactor = MTLBlendFactorOne;
+            ca.destinationRGBBlendFactor = MTLBlendFactorOne;
+            ca.sourceAlphaBlendFactor = MTLBlendFactorZero;
+            ca.destinationAlphaBlendFactor = MTLBlendFactorOne;
+            p_mg_comp = [dev newRenderPipelineStateWithDescriptor:pd error:&err];
+        }
+        if (!k_mg_down || !k_mg_blur || !p_mg_comp) LOG("gpu metal: magic glow unavailable\n");
         if (id<MTLLibrary> sl = [dev newLibraryWithSource:[NSString stringWithUTF8String:kSmoothMSL] options:nil error:&err]) {
             k_sm_acc = [dev newComputePipelineStateWithFunction:[sl newFunctionWithName:@"k_sm_acc"] error:&err];
             k_sm_proj = [dev newComputePipelineStateWithFunction:[sl newFunctionWithName:@"k_sm_proj"] error:&err];
@@ -2133,6 +2165,143 @@ void smooth_encode(id<MTLCommandBuffer> cb, const Slice &gbuf, const Slice &cbuf
         run(k_sm_refine, segs[i].count * n * n);
     }
     [ce endEncoding];
+}
+
+// ---------------------------------------------------------------- magic glow
+// The draws of listed spell textures (procedural_magic.txt, fx 2) are drawn again after the pass into an emissive
+// target (fx 3: premultiplied, added up, depth-tested against the scene without writing), which is reduced to a
+// quarter, blurred, and added onto the frame with rising, twinkling sparkles where it glows (shaders/kernels.metal
+// k_mg_*). That puts glow and particles around the spell, outside its thin geometry. GPU_MAGIC_GLOW=0 turns it off,
+// GPU_MAGIC_AMOUNT scales it.
+struct MagicDraw {
+    DrawState ds;
+    size_t uo = 0, lo = SIZE_MAX, fo = SIZE_MAX;
+    id<MTLTexture> tex[3];
+    id<MTLSamplerState> smp[3];
+    MTLScissorRect sc;
+    size_t seg = 0;
+};
+bool magic_glow_on() {
+    static const char *e = getenv("GPU_MAGIC_GLOW");
+    return (!e || atoi(e) != 0) && k_mg_down && k_mg_blur && p_mg_comp;
+}
+std::array<float, 2> magic_up() {
+    static const std::array<float, 2> up = [] {
+        float ux = 1.0f, uy = 0.0f;
+        if (const char *w = getenv("GPU_MAGIC_UP")) sscanf(w, "%f,%f", &ux, &uy);
+        const float l = std::max(1e-3f, std::sqrt(ux * ux + uy * uy));
+        return std::array<float, 2>{ux / l, uy / l};
+    }();
+    return up;
+}
+float magic_amount() {
+    static const float a = getenv("GPU_MAGIC_AMOUNT") ? (float)atof(getenv("GPU_MAGIC_AMOUNT")) : 1.0f;
+    return a;
+}
+id<MTLTexture> mg_e, mg_q[2];
+void magic_glow(const std::vector<MagicDraw> &draws, GRT &col, GRT &dep, const RTConfig &rt, const MBatch &mb,
+                const Slice &gbuf, const Slice &cbuf, const Slice &ibuf, id<MTLBuffer> ubuf, size_t uoff,
+                id<MTLCommandBuffer> cb) {
+    const u32 W = (u32)col.tex.width, H = (u32)col.tex.height;
+    if (!dep.tex || dep.tex.width != W || dep.tex.height != H) return;
+    auto make = [&](id<MTLTexture> __strong &t, MTLPixelFormat pf, u32 w, u32 h, MTLTextureUsage use) {
+        if (t && t.width == w && t.height == h) return;
+        MTLTextureDescriptor *d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:pf width:w height:h mipmapped:NO];
+        d.storageMode = MTLStorageModePrivate;
+        d.usage = use;
+        t = [dev newTextureWithDescriptor:d];
+    };
+    make(mg_e, MTLPixelFormatRGBA8Unorm, W, H, MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead);
+    const u32 qw = (W + 3) / 4, qh = (H + 3) / 4;
+    for (auto &q : mg_q) make(q, MTLPixelFormatRGBA16Float, qw, qh, MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite);
+    // 1. the spell, again, alone
+    MTLRenderPassDescriptor *rp = [MTLRenderPassDescriptor renderPassDescriptor];
+    rp.colorAttachments[0].texture = mg_e;
+    rp.colorAttachments[0].loadAction = MTLLoadActionClear;
+    rp.colorAttachments[0].clearColor = MTLClearColorMake(0, 0, 0, 0);
+    rp.colorAttachments[0].storeAction = MTLStoreActionStore;
+    rp.depthAttachment.texture = dep.tex;
+    rp.stencilAttachment.texture = dep.tex;
+    rp.depthAttachment.loadAction = rp.stencilAttachment.loadAction = MTLLoadActionLoad;
+    rp.depthAttachment.storeAction = rp.stencilAttachment.storeAction = MTLStoreActionStore;
+    id<MTLRenderCommandEncoder> re = [cb renderCommandEncoderWithDescriptor:rp];
+    label(re, "magic glow: spell %08x", col.addr);
+    [re setViewport:(MTLViewport){0, 0, (double)rt.w * S, (double)rt.h * S, 0, 1}];
+    [re setDepthClipMode:MTLDepthClipModeClamp];
+    [re setFrontFacingWinding:MTLWindingCounterClockwise];
+    [re setVertexBuffer:gbuf.buf offset:gbuf.off atIndex:0];
+    [re setVertexBuffer:cbuf.buf offset:cbuf.off atIndex:1];
+    [re setVertexBuffer:ibuf.buf offset:ibuf.off atIndex:2];
+    int drawn = 0;
+    for (const MagicDraw &m : draws) {
+        id<MTLRenderPipelineState> ps = get_pipeline(m.ds);
+        if (!ps) continue;
+        const DrawState &ds = m.ds;
+        [re setRenderPipelineState:ps];
+        [re setDepthStencilState:get_dss(ds)];
+        struct {
+            float rt[4], vp[4], clip[4];
+            u32 flags[4];
+        } vd = {{(float)rt.w, (float)rt.h, ds.depth_scale, ds.depth_offset},
+                {ds.vp_hw, ds.vp_hh, ds.vp_x, ds.vp_y},
+                {ds.clip[0], ds.clip[1], ds.clip[2], ds.clip[3]},
+                {(u32)ds.clip_enable, 0, 0, 0}};
+        [re setVertexBytes:&vd length:sizeof vd atIndex:3];
+        [re setCullMode:ds.cull == 1 ? MTLCullModeFront : ds.cull == 2 ? MTLCullModeBack : MTLCullModeNone];
+        const u32 bc = ds.blend_color;
+        [re setBlendColorRed:(bc & 255) / 255.0f green:((bc >> 8) & 255) / 255.0f blue:((bc >> 16) & 255) / 255.0f
+                       alpha:(bc >> 24) / 255.0f];
+        [re setScissorRect:m.sc];
+        [re setFragmentBuffer:ubuf offset:uoff + m.uo atIndex:0];
+        if (m.lo != SIZE_MAX) [re setFragmentBuffer:ubuf offset:uoff + m.lo atIndex:1];
+        if (m.fo != SIZE_MAX) [re setFragmentBuffer:ubuf offset:uoff + m.fo atIndex:2];
+        for (int k = 0; k < 3; k++)
+            if (m.tex[k]) {
+                [re setFragmentTexture:m.tex[k] atIndex:k];
+                [re setFragmentSamplerState:m.smp[k] atIndex:k];
+            }
+        const MSeg &seg = mb.segs[m.seg];
+        [re drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:seg.first vertexCount:seg.count];
+        drawn++;
+    }
+    [re endEncoding];
+    if (!drawn) return;
+    // 2. a quarter, blurred
+    id<MTLComputeCommandEncoder> ce = [cb computeCommandEncoder];
+    label(ce, "magic glow: blur");
+    [ce setComputePipelineState:k_mg_down];
+    [ce setTexture:mg_e atIndex:0];
+    [ce setTexture:mg_q[0] atIndex:1];
+    dispatch2d(ce, qw, qh);
+    [ce setComputePipelineState:k_mg_blur];
+    const int dx[2] = {1, 0}, dy[2] = {0, 1};
+    [ce setTexture:mg_q[0] atIndex:0];
+    [ce setTexture:mg_q[1] atIndex:1];
+    [ce setBytes:dx length:sizeof dx atIndex:0];
+    dispatch2d(ce, qw, qh);
+    [ce setTexture:mg_q[1] atIndex:0];
+    [ce setTexture:mg_q[0] atIndex:1];
+    [ce setBytes:dy length:sizeof dy atIndex:0];
+    dispatch2d(ce, qw, qh);
+    [ce endEncoding];
+    // 3. added onto the frame, with the sparkles
+    MTLRenderPassDescriptor *cp = [MTLRenderPassDescriptor renderPassDescriptor];
+    cp.colorAttachments[0].texture = col.tex;
+    cp.colorAttachments[0].loadAction = MTLLoadActionLoad;
+    cp.colorAttachments[0].storeAction = MTLStoreActionStore;
+    id<MTLRenderCommandEncoder> ae = [cb renderCommandEncoderWithDescriptor:cp];
+    label(ae, "magic glow: add %08x", col.addr);
+    [ae setViewport:(MTLViewport){0, 0, (double)rt.w * S, (double)rt.h * S, 0, 1}];
+    [ae setRenderPipelineState:p_mg_comp];
+    [ae setFragmentTexture:mg_q[0] atIndex:0];
+    const std::array<float, 2> up = magic_up();
+    const float p[4] = {(float)((double)g_frame.load(std::memory_order_relaxed) / 60.0), up[0], up[1], magic_amount()};
+    const float p2[4] = {(float)S, 0, 0, 0};
+    [ae setFragmentBytes:p length:sizeof p atIndex:0];
+    [ae setFragmentBytes:p2 length:sizeof p2 atIndex:1];
+    [ae drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+    [ae endEncoding];
+    col.ms_valid = false;  // (a kept multisampled copy is older now)
 }
 
 void metal_flush(const RTConfig &rt, const MBatch &mb) {
@@ -2476,6 +2645,7 @@ void metal_flush(const RTConfig &rt, const MBatch &mb) {
         id<MTLBuffer> ubuf = us.buf;
         u8 *ub = us.p;
         bool wrote_color = false, wrote_depth = false;
+        std::vector<MagicDraw> magic;
         int seg_i = draw_base - 1;
         for (const MSeg &seg : mb.segs) {
             const DrawState &ds = *seg.ds;
@@ -2503,14 +2673,14 @@ void metal_flush(const RTConfig &rt, const MBatch &mb) {
                 if (hit) continue;
             }
             const bool soft = soft_ok && soft_draw(ds);
-            const bool sand = sand_draw(ds);
+            const u8 fx = fx_draw(ds);
             if (soft && !soft_fresh) soft_snapshot();
-            if (soft || sand) {
+            if (soft || fx) {
                 soft_ds = ds;
                 soft_ds.soft = soft;
-                soft_ds.fx = sand ? 1 : 0;
+                soft_ds.fx = fx;
             }
-            id<MTLRenderPipelineState> ps = get_pipeline(soft || sand ? soft_ds : ds);
+            id<MTLRenderPipelineState> ps = get_pipeline(soft || fx ? soft_ds : ds);
             if (!ps) {
                 col.skipped++;
                 continue;
@@ -2541,6 +2711,9 @@ void metal_flush(const RTConfig &rt, const MBatch &mb) {
             u32 sc[4];
             if (!scissor_rect(ds, rt, S, sc)) continue;
             [re setScissorRect:(MTLScissorRect){sc[0], sc[1], sc[2], sc[3]}];
+            size_t rec_lo = SIZE_MAX, rec_fo = SIZE_MAX;  // (for the magic glow's second drawing of this draw)
+            id<MTLTexture> rec_tex[3] = {nil, nil, nil};
+            id<MTLSamplerState> rec_smp[3] = {nil, nil, nil};
             // uniforms
             const size_t uo = ualloc(sizeof(Uni));
             Uni &u = *(Uni *)(ub + uo);
@@ -2559,6 +2732,7 @@ void metal_flush(const RTConfig &rt, const MBatch &mb) {
                     lo = it->second;
                 }
                 [re setFragmentBuffer:ubuf offset:us.off + lo atIndex:1];
+                rec_lo = lo;
             }
             if (ds.fog) {
                 const void *fk = ds.fog_lut.get();
@@ -2572,6 +2746,7 @@ void metal_flush(const RTConfig &rt, const MBatch &mb) {
                     fo = it->second;
                 }
                 [re setFragmentBuffer:ubuf offset:us.off + fo atIndex:2];
+                rec_fo = fo;
             }
             [re setFragmentBuffer:ubuf offset:us.off + uo atIndex:0];
             // textures
@@ -2606,7 +2781,9 @@ void metal_flush(const RTConfig &rt, const MBatch &mb) {
                         tex = black;
                     }
                     [re setFragmentTexture:tex atIndex:k];
-                    [re setFragmentSamplerState:get_sampler(t, (u32)tex.mipmapLevelCount, ul, is_hd) atIndex:k];
+                    rec_tex[k] = tex;
+                    rec_smp[k] = get_sampler(t, (u32)tex.mipmapLevelCount, ul, is_hd);
+                    [re setFragmentSamplerState:rec_smp[k] atIndex:k];
                     // the LOD bias of a texture without mipmaps does nothing on the PICA (games leave any value);
                     // upscaled, it has levels: no bias then, or a positive one would pick the original level
                     if (is_hd || (ul && tex.mipmapLevelCount == ul + 1)) u.bias[k] = 0;
@@ -2618,7 +2795,14 @@ void metal_flush(const RTConfig &rt, const MBatch &mb) {
                 }
             }
             if (soft) [re setFragmentTexture:soft_dep atIndex:8];
-            if (sand) {
+            if (fx == 2) {
+                // magic: x time, yz up on screen in target coordinates, w amount (GPU_MAGIC_UP, GPU_MAGIC_AMOUNT)
+                const std::array<float, 2> up = magic_up();
+                const float fxp[4] = {(float)((double)g_frame.load(std::memory_order_relaxed) / 60.0), up[0], up[1],
+                                      magic_amount()};
+                [re setFragmentBytes:fxp length:sizeof fxp atIndex:3];
+            }
+            if (fx == 1) {
                 static const std::array<float, 2> wind = [] {
                     float wx = 0.0f, wy = -1.0f;  // (in the target: the screens are drawn turned, +y is right): leftward, as the game's clouds drift
                     if (const char *w = getenv("GPU_SAND_WIND")) sscanf(w, "%f,%f", &wx, &wy);
@@ -2635,6 +2819,19 @@ void metal_flush(const RTConfig &rt, const MBatch &mb) {
                        vertexCount:seg.count * sm_n * sm_n];
             else
                 [re drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:seg.first vertexCount:seg.count];
+            if (fx == 2 && dep && magic_glow_on()) {
+                MagicDraw md;
+                md.ds = ds;
+                md.ds.fx = 3;
+                md.ds.soft = false;
+                md.uo = uo;
+                md.lo = rec_lo;
+                md.fo = rec_fo;
+                for (int k = 0; k < 3; k++) md.tex[k] = rec_tex[k], md.smp[k] = rec_smp[k];
+                md.sc = (MTLScissorRect){sc[0], sc[1], sc[2], sc[3]};
+                md.seg = &seg - mb.segs.data();
+                magic.push_back(md);
+            }
             if (ds.color_write) wrote_color = true;
             if (ds.depth_write || (ds.stencil && ds.st_mask_w)) {
                 wrote_depth = true;
@@ -2642,6 +2839,7 @@ void metal_flush(const RTConfig &rt, const MBatch &mb) {
             }
         }
         [re endEncoding];
+        if (!magic.empty()) magic_glow(magic, col, *dep, rt, mb, gbuf, cbuf, ibuf, ubuf, us.off, cb);
         arena_trim(us, uoff);
         const double t1 = g_stats ? now_ms() : 0;
         if (tf_cb) {  // texture upscaling, before the draws that sample the results

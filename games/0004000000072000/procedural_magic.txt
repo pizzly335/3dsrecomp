@@ -1,0 +1,4 @@
+# Procedural magic (runtime/gpu/metal.mm fx_draw, fsgen.cpp DrawState::fx 2): draws sampling one of these textures get
+# a glow halo, a shimmering white-hot core and rising sparkles, made at screen resolution. One texture hash per line.
+5c0d450b1e4864da  32x256 rune strip: the Dark Mage's spell ribbons
+71051e41a8c484fb  64x64 fire swirl: the Dark Mage's spell

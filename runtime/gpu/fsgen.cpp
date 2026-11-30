@@ -480,7 +480,7 @@ std::string gen_fs_body(const DrawState &ds, const FsOptions &opt, bool &hwb_out
         "    if (absm) { r = two ? abs(r) : max(r, 0.0); const float fl = floor(r * 256.0); idx = uint(clamp(fl, 0.0, 255.0)); delta = r * 256.0 - float(idx); }\n"
         "    else { const float fl = floor(r * 128.0); const int si = int(clamp(fl, -128.0, 127.0)); delta = r * 128.0 - float(si); idx = uint(si) & 255u; }\n"
         "    const float2 e = lut[s * 256 + idx]; return e.x + e.y * delta; }\n");
-    if (ds.fx && ds.need_shade)
+    if ((ds.fx == 1 || ds.fx == 2) && ds.need_shade)
         g.f("static inline float fx_h(float2 p) { return fract(sin(dot(p, float2(127.1, 311.7))) * 43758.5453); }\n"
             "static inline float fx_n(float2 p) { const float2 i = floor(p); float2 f = fract(p); f = f * f * (3.0 - 2.0 * f);\n"
             "    return mix(mix(fx_h(i), fx_h(i + float2(1, 0)), f.x), mix(fx_h(i + float2(0, 1)), fx_h(i + float2(1, 1)), f.x), f.y); }\n"
@@ -499,7 +499,7 @@ std::string gen_fs_body(const DrawState &ds, const FsOptions &opt, bool &hwb_out
     if (cube)
         for (int f = 1; f < 6; f++) g.f(", texture2d<float> f%d [[texture(%d)]]", f, 2 + f);
     if (ds.soft && ds.need_shade) g.f(", depth2d<float, access::read> sdep [[texture(8)]]");
-    if (ds.fx && ds.need_shade) g.f(", constant float4 &fxp [[buffer(3)]]");
+    if ((ds.fx == 1 || ds.fx == 2) && ds.need_shade) g.f(", constant float4 &fxp [[buffer(3)]]");
     g.f("%s) {\n    FOut o;\n", hwb || !ds.need_shade ? "" : ", float4 dstc [[color(0)]]");
     }
     // depth
@@ -635,6 +635,20 @@ std::string gen_fs_body(const DrawState &ds, const FsOptions &opt, bool &hwb_out
             "      tx0.a = uint(saturate(a) * 255.0 + 0.5); }\n",
             coord, t.type == 3 ? " / tw" : "");
     }
+    if (ds.fx == 2 && !g.glsl && ds.need_tex[0] && !ds.tex[0].null_tex) {
+        // procedural magic (rune ribbons, fire swirls): a white-hot core that shimmers along the shapes. The glow
+        // around them and the sparkles need room outside the geometry: metal.mm draws them (magic_glow, fx 3).
+        // fxp: x time (s), w amount.
+        const TexUnitState &t = ds.tex[0];
+        const char *coord = t.coord == 0 ? "c0" : t.coord == 1 ? "c1" : "c2";
+        g.f("    { const float T = fxp.x; const float K = fxp.w;\n"
+            "      const float2 uv = %s%s;\n"
+            "      const float a0 = float(tx0.a) / 255.0; float3 rgb = float3(tx0.rgb) / 255.0;\n"
+            "      const float sh = fx_fbm(uv * 9.0 + float2(T * 1.3, -T * 0.9));\n"
+            "      rgb = mix(rgb, float3(1.0), saturate(a0 * a0 * K * (0.15 + 0.7 * sh)));\n"
+            "      tx0.rgb = uint3(saturate(rgb) * 255.0 + 0.5); }\n",
+            coord, t.type == 3 ? " / tw" : "");
+    }
     if (ds.lighting) gen_lighting(g, ds.light);
     // texture combiners
     g.f("    uint4 outc = unpack(u.tevc.x), buf = unpack(u.tevc.y), nxt = unpack(u.tevc.z);\n");
@@ -676,7 +690,10 @@ std::string gen_fs_body(const DrawState &ds, const FsOptions &opt, bool &hwb_out
             ds.fog_flip ? "1.0 - zd" : "zd");
     if (hwb) {
         // fixed-function blending / plain copy; channel masks are in the pipeline
-        g.f("    o.c = float4(outc) / 255.0;\n    return o;\n}\n");
+        if (ds.fx == 3)  // (the magic glow's emissive target, added up: premultiplied)
+            g.f("    { const float4 c = float4(outc) / 255.0; o.c = float4(c.rgb * c.a, c.a); }\n    return o;\n}\n");
+        else
+            g.f("    o.c = float4(outc) / 255.0;\n    return o;\n}\n");
         return g.s;
     }
     // blending / logic op with the destination (programmable blending)
