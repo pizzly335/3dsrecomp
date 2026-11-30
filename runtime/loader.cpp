@@ -160,7 +160,8 @@ void load_game(const std::string &dir) {
         if (off + size > code.size()) size = (u32)code.size() - off;
         memcpy(gptr(addr), &code[off], size);
     };
-    copy(g_game.text_addr, g_game.text_size);
+    // (the loader maps whole pages: a code patch may have put code past the text size, in its last page)
+    copy(g_game.text_addr, (g_game.text_size + 0xFFF) & ~0xFFFu);
     copy(g_game.ro_addr, g_game.ro_size);
     copy(g_game.data_addr, g_game.data_size);
     memset(gptr(g_game.data_addr + g_game.data_size), 0, g_game.bss_size);

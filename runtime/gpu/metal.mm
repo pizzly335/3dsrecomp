@@ -166,6 +166,10 @@ id<MTLCommandQueue> queue;
 id<MTLComputePipelineState> k_rot, k_xfer, k_snap, k_enc, k_dec, k_dec_depth, k_enc_depth, k_tconv;
 u32 S = 1;                     // internal resolution scale
 u32 MS = 1;                    // MSAA samples per pixel of the scaled render targets (GPU_MSAA)
+// colour render targets (and the pipelines drawing into them, the GPU snapshots of them): half float, so blending
+// and the post-processing chain keep more than 8 bits (no banding in glows and gradients); the display conversion
+// dithers down to 8 bits (k_rot). GPU_COLOR8=1: 8-bit targets as before.
+MTLPixelFormat kColorPF = MTLPixelFormatRGBA16Float;
 // The multisampled targets live in tile memory only (memoryless): each pass resolves them into the single-sample
 // targets and the next one restores its samples from those, instead of loading and storing every sample through
 // memory between passes (most of the GPU's time at high scales). Earlier passes' edges stay antialiased (resolved);
@@ -179,6 +183,7 @@ id<MTLRenderPipelineState> p_rcolor, p_rdepth;  // restore a multisampled target
 id<MTLComputePipelineState> k_ao, k_ao_blur;
 id<MTLComputePipelineState> k_mg_down, k_mg_blur;  // magic glow
 id<MTLComputePipelineState> k_shadow_blur;          // soft shadows
+id<MTLComputePipelineState> k_bloom_curve;          // modern bloom
 id<MTLRenderPipelineState> p_mg_comp;
 id<MTLComputePipelineState> k_sm_acc, k_sm_proj, k_sm_borrow, k_sm_refine;  // model smoothing (shaders/smooth.metal)
 id<MTLRenderPipelineState> p_ao_mul;  // multiplies a target's colour by the AO
@@ -334,7 +339,7 @@ GRT &get_rt(u32 addr, u32 w, u32 h, u32 fmt, bool depth) {
     r->fmt = fmt;
     r->depth = depth;
     MTLTextureDescriptor *d = [MTLTextureDescriptor
-        texture2DDescriptorWithPixelFormat:depth ? MTLPixelFormatDepth32Float_Stencil8 : MTLPixelFormatRGBA8Unorm
+        texture2DDescriptorWithPixelFormat:depth ? MTLPixelFormatDepth32Float_Stencil8 : kColorPF
                                      width:w * S
                                     height:h * S
                                  mipmapped:NO];
@@ -515,7 +520,8 @@ bool listed_texture(const TexEntry *e, const char *file) {
 bool soft_texture(const TexEntry *e) { return listed_texture(e, "soft_particles.txt"); }
 // procedural effect variants (fsgen.cpp, DrawState::fx) for draws whose first texture is listed:
 // 1 the sand haze (procedural_sand.txt, GPU_SAND=0 off), 2 magic runes (procedural_magic.txt, GPU_MAGIC=0 off),
-// 4 modern dust (the smoke and dust puffs of soft_particles.txt, GPU_DUST=0 off, GPU_DUST_AMOUNT)
+// 4 modern dust (the smoke and dust puffs of soft_particles.txt, GPU_DUST=0 off, GPU_DUST_AMOUNT),
+// 5 a screen vignette made lighter (vignette.txt, GPU_VIGNETTE: its opacity, default 0.5; 1 as the game)
 u8 fx_draw(const DrawState &d) {
     if (!d.need_shade || !d.need_tex[0] || d.tex[0].null_tex || d.tex[0].surf || d.tex[0].type != 0) return 0;
     auto on = [](const char *env) {
@@ -526,6 +532,7 @@ u8 fx_draw(const DrawState &d) {
     if (sand_on && listed_texture(d.tex[0].face[0], "procedural_sand.txt")) return 1;
     if (magic_on && listed_texture(d.tex[0].face[0], "procedural_magic.txt")) return 2;
     if (dust_on && listed_texture(d.tex[0].face[0], "soft_particles.txt")) return 4;  // modern dust
+    if (listed_texture(d.tex[0].face[0], "vignette.txt")) return 5;  // vignette opacity (GPU_VIGNETTE)
     return 0;
 }
 bool soft_draw(const DrawState &d) {
@@ -1211,7 +1218,7 @@ id<MTLRenderPipelineState> build_pipeline(const DrawState &ds) {
         MTLRenderPipelineDescriptor *pd = [MTLRenderPipelineDescriptor new];
         pd.vertexFunction = vf;
         pd.fragmentFunction = ff;
-        pd.colorAttachments[0].pixelFormat = MTLPixelFormatRGBA8Unorm;
+        pd.colorAttachments[0].pixelFormat = kColorPF;
         MTLColorWriteMask wm = MTLColorWriteMaskNone;
         if (ds.color_write && ds.need_shade) {
             if (!hw_blend(ds)) {
@@ -1846,7 +1853,7 @@ id<MTLTexture> surface_snapshot(u32 addr, u32 w, u32 h, u32 fmt, u32 levels, id<
     const u32 T = nlev > 1 ? snap_scale() : S;
     Snap &sn = snaps[(u64)addr << 32 ^ (u64)w << 20 ^ (u64)h << 4 ^ fmt ^ (u64)nlev << 12];
     if (!sn.tex || sn.tex.width != w * T || sn.tex.height != h * T || sn.tex.mipmapLevelCount != nlev) {
-        MTLTextureDescriptor *d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm
+        MTLTextureDescriptor *d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:kColorPF
                                                                                      width:w * T
                                                                                     height:h * T
                                                                                  mipmapped:nlev > 1];
@@ -1913,6 +1920,7 @@ bool metal_init() {
         const char *sc = getenv("GPU_SCALE");
         scale_fixed = sc && atoi(sc) > 0;
         S = scale_fixed ? (u32)std::clamp(atoi(sc), 1, 4) : 2;
+        if (const char *c8 = getenv("GPU_COLOR8"); c8 && atoi(c8)) kColorPF = MTLPixelFormatRGBA8Unorm;
         const char *ms = getenv("GPU_MSAA");
         MS = ms ? (u32)std::clamp(atoi(ms), 1, 8) : kDefaultMSAA;
         while (MS > 1 && ((MS & (MS - 1)) || ![dev supportsTextureSampleCount:MS])) MS--;
@@ -1921,7 +1929,7 @@ bool metal_init() {
             MTLRenderPipelineDescriptor *pd = [MTLRenderPipelineDescriptor new];
             pd.vertexFunction = [lib newFunctionWithName:@"k_full"];
             pd.fragmentFunction = [lib newFunctionWithName:@"k_rcolor"];
-            pd.colorAttachments[0].pixelFormat = MTLPixelFormatRGBA8Unorm;
+            pd.colorAttachments[0].pixelFormat = kColorPF;
             pd.depthAttachmentPixelFormat = MTLPixelFormatDepth32Float_Stencil8;
             pd.stencilAttachmentPixelFormat = MTLPixelFormatDepth32Float_Stencil8;
             pd.rasterSampleCount = MS;
@@ -1949,7 +1957,7 @@ bool metal_init() {
             pd.vertexFunction = [lib newFunctionWithName:@"k_full"];
             pd.fragmentFunction = [lib newFunctionWithName:@"k_ao_mul"];
             MTLRenderPipelineColorAttachmentDescriptor *ca = pd.colorAttachments[0];
-            ca.pixelFormat = MTLPixelFormatRGBA8Unorm;
+            ca.pixelFormat = kColorPF;
             ca.blendingEnabled = YES;  // colour * AO, alpha kept
             ca.sourceRGBBlendFactor = MTLBlendFactorZero;
             ca.destinationRGBBlendFactor = MTLBlendFactorSourceColor;
@@ -1960,13 +1968,14 @@ bool metal_init() {
         if (!k_ao || !k_ao_blur || !p_ao_mul) LOG("gpu metal: ambient occlusion unavailable\n");
         k_mg_down = [dev newComputePipelineStateWithFunction:[lib newFunctionWithName:@"k_mg_down"] error:&err];
         k_shadow_blur = [dev newComputePipelineStateWithFunction:[lib newFunctionWithName:@"k_shadow_blur"] error:&err];
+        k_bloom_curve = [dev newComputePipelineStateWithFunction:[lib newFunctionWithName:@"k_bloom_curve"] error:&err];
         k_mg_blur = [dev newComputePipelineStateWithFunction:[lib newFunctionWithName:@"k_mg_blur"] error:&err];
         {
             MTLRenderPipelineDescriptor *pd = [MTLRenderPipelineDescriptor new];
             pd.vertexFunction = [lib newFunctionWithName:@"k_full"];
             pd.fragmentFunction = [lib newFunctionWithName:@"k_mg_comp"];
             MTLRenderPipelineColorAttachmentDescriptor *ca = pd.colorAttachments[0];
-            ca.pixelFormat = MTLPixelFormatRGBA8Unorm;
+            ca.pixelFormat = kColorPF;
             ca.blendingEnabled = YES;  // added, alpha kept
             ca.sourceRGBBlendFactor = MTLBlendFactorOne;
             ca.destinationRGBBlendFactor = MTLBlendFactorOne;
@@ -2171,6 +2180,18 @@ void smooth_encode(id<MTLCommandBuffer> cb, const Slice &gbuf, const Slice &cbuf
     [ce endEncoding];
 }
 
+// ---------------------------------------------------------------- smooth cut-out edges
+// With MSAA, alpha-tested cut-outs (grass, hair, feathers, leaves) normally keep a hard, aliased edge: the test
+// passes or fails per pixel. Their shader instead covers the share of the pixel's samples that is past the
+// threshold (fsgen.cpp, DrawState::a2c). Only for draws that write depth (the cut-outs of models and scenery) and
+// the "greater/less" tests. GPU_A2C=0 turns it off.
+bool a2c_draw(const DrawState &d) {
+    static const char *e = getenv("GPU_A2C");
+    if (MS <= 1 || (e && !atoi(e))) return false;
+    return d.need_shade && d.alpha_test && d.alpha_func >= 4 && d.alpha_func <= 7 && d.depth_write && d.color_write &&
+           hw_blend(d);
+}
+
 // ---------------------------------------------------------------- soft shadows
 // Awakening's character shadows are a silhouette texture the game renders from above and copies to a GPU surface
 // that the floor samples. At internal scale they are razor sharp; listed surfaces (games/<title id>/soft_shadow.txt:
@@ -2230,6 +2251,58 @@ id<MTLTexture> blur_surface(id<MTLTexture> src, id<MTLCommandBuffer> cb) {
     return out;
 }
 
+// ---------------------------------------------------------------- modern bloom
+// Awakening's battle glow adds a blurred copy of the frame (section 4 of RENDERING.md): a haze that washes out
+// contrast, strongest in bright scenes (the desert). Its glow texture (a GPU copy listed in games/<title id>/bloom.txt:
+// "<address> <width> <height>") goes through a curve before it is sampled: scaled by GPU_BLOOM_GAIN (default 0.6).
+// A threshold (GPU_BLOOM_T) and a uniform lift (GPU_BLOOM_LIFT) exist for experiments but are off: the texture is
+// faint and smooth, and cutting it at a threshold leaves blocky patches. GPU_BLOOM=0: the game's own glow.
+const std::vector<ShadowSurf> &bloom_list() {
+    static std::vector<ShadowSurf> v;
+    static bool loaded = false;
+    if (loaded) return v;
+    loaded = true;
+    const char *e = getenv("GPU_BLOOM");
+    if (e && !atoi(e)) return v;
+    for (const std::string &p : {g_game.dir + "/bloom.txt",
+                                 std::string(RECOMP_SOURCE_DIR) + "/games/" + title_id_hex() + "/bloom.txt"}) {
+        FILE *f = fopen(p.c_str(), "r");
+        if (!f) continue;
+        char line[256];
+        while (fgets(line, sizeof line, f)) {
+            ShadowSurf s{};
+            if (line[0] != '#' && sscanf(line, "%x %u %u", &s.addr, &s.w, &s.h) == 3) v.push_back(s);
+        }
+        fclose(f);
+        break;
+    }
+    return v;
+}
+bool bloom_surface_listed(u32 addr, u32 w, u32 h) {
+    for (const ShadowSurf &s : bloom_list())
+        if (s.addr == addr && s.w == w && s.h == h) return true;
+    return false;
+}
+id<MTLTexture> bloom_surface(id<MTLTexture> src, id<MTLCommandBuffer> cb) {
+    if (!k_bloom_curve) return src;
+    auto env = [](const char *n, float d) { return getenv(n) ? (float)atof(getenv(n)) : d; };
+    static const float p[4] = {env("GPU_BLOOM_T", 0.0f), env("GPU_BLOOM_GAIN", 0.6f), env("GPU_BLOOM_LIFT", 0.0f), 0};
+    MTLTextureDescriptor *d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:src.pixelFormat width:src.width
+                                                                                height:src.height mipmapped:NO];
+    d.storageMode = MTLStorageModePrivate;
+    d.usage = MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite;
+    id<MTLTexture> out = [dev newTextureWithDescriptor:d];
+    id<MTLComputeCommandEncoder> ce = [cb computeCommandEncoder];
+    label(ce, "modern bloom");
+    [ce setComputePipelineState:k_bloom_curve];
+    [ce setTexture:src atIndex:0];
+    [ce setTexture:out atIndex:1];
+    [ce setBytes:p length:sizeof p atIndex:0];
+    dispatch2d(ce, (u32)src.width, (u32)src.height);
+    [ce endEncoding];
+    return out;
+}
+
 // ---------------------------------------------------------------- magic glow
 // The draws of listed spell textures (procedural_magic.txt, fx 2) are drawn again after the pass into an emissive
 // target (fx 3: premultiplied, added up, depth-tested against the scene without writing), which is reduced to a
@@ -2274,7 +2347,7 @@ void magic_glow(const std::vector<MagicDraw> &draws, GRT &col, GRT &dep, const R
         d.usage = use;
         t = [dev newTextureWithDescriptor:d];
     };
-    make(mg_e, MTLPixelFormatRGBA8Unorm, W, H, MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead);
+    make(mg_e, kColorPF, W, H, MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead);
     const u32 qw = (W + 3) / 4, qh = (H + 3) / 4;
     for (auto &q : mg_q) make(q, MTLPixelFormatRGBA16Float, qw, qh, MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite);
     // 1. the spell, again, alone
@@ -2390,10 +2463,17 @@ void metal_flush(const RTConfig &rt, const MBatch &mb) {
             LOG("ptrace   #%d (p%d) vp %.0fx%.0f@%.0f,%.0f sc%u %d,%d-%d,%d\n", di, di - fd_post, d.vp_hw * 2, d.vp_hh * 2, d.vp_x, d.vp_y,
                 d.scissor_mode, d.sc_x1, d.sc_y1, d.sc_x2, d.sc_y2);
             di++;
-            LOG("ptrace   draw n=%u lit=%d blend=%d eq=%u/%u f=%u,%u/%u,%u bc=%08x depth t%d w%d f%u wbuf%d %.4g,%.4g cw=%d shade=%d tev=%u%s%s\n",
-                sg.count, d.lighting, d.blend, d.eq_rgb, d.eq_a, d.sf_rgb, d.df_rgb, d.sf_a, d.df_a, d.blend_color, d.depth_test,
+            LOG("ptrace   draw n=%u lit=%d at=%d/%u/%u blend=%d eq=%u/%u f=%u,%u/%u,%u bc=%08x depth t%d w%d f%u wbuf%d %.4g,%.4g cw=%d shade=%d tev=%u%s%s\n",
+                sg.count, d.lighting, d.alpha_test, d.alpha_func, d.alpha_ref, d.blend, d.eq_rgb, d.eq_a, d.sf_rgb, d.df_rgb, d.sf_a, d.df_a, d.blend_color, d.depth_test,
                 d.depth_write, d.depth_func, d.wbuffer, d.depth_scale, d.depth_offset, d.color_write, d.need_shade, d.tev_count,
                 d.skip ? " SKIP" : "", tx);
+            if (getenv("GPU_PTRACE_TEV"))  // the combiner stages: sources (c/a), modifiers, ops, scales
+                for (u32 i = 0; i < d.tev_count; i++) {
+                    const TevStageState &t = d.tev[d.tev_list[i]];
+                    LOG("ptrace     tev%u c=%x,%x,%x m=%x,%x,%x op=%x x%u | a=%x,%x,%x m=%x,%x,%x op=%x x%u upd=%d%d\n",
+                        d.tev_list[i], t.csrc[0], t.csrc[1], t.csrc[2], t.cmod[0], t.cmod[1], t.cmod[2], t.cop, t.cmul,
+                        t.asrc[0], t.asrc[1], t.asrc[2], t.amod[0], t.amod[1], t.amod[2], t.aop, t.amul, t.upd_rgb, t.upd_a);
+                }
         }
     }
     if (rt.color_fmt & 0x80) {
@@ -2587,10 +2667,11 @@ void metal_flush(const RTConfig &rt, const MBatch &mb) {
         // soft shadows: GPU copies the game uses as a shadow texture (soft_shadow.txt) are sampled blurred
         for (const MSeg &seg : mb.segs)
             for (const TexUnitState &t : seg.ds->tex)
-                if (t.surf && soft_shadow_surface(t.surf_addr, t.w, t.h)) {
+                if (t.surf && (soft_shadow_surface(t.surf_addr, t.w, t.h) || bloom_surface_listed(t.surf_addr, t.w, t.h))) {
                     auto it = surf_tex.find(surf_key(t));
                     if (it != surf_tex.end() && it->second && !blurred.count((__bridge const void *)it->second)) {
-                        it->second = blur_surface(it->second, cb);
+                        it->second = soft_shadow_surface(t.surf_addr, t.w, t.h) ? blur_surface(it->second, cb)
+                                                                               : bloom_surface(it->second, cb);
                         blurred.insert((__bridge const void *)it->second);
                     }
                 }
@@ -2748,13 +2829,15 @@ void metal_flush(const RTConfig &rt, const MBatch &mb) {
             }
             const bool soft = soft_ok && soft_draw(ds);
             const u8 fx = fx_draw(ds);
+            const bool a2c = a2c_draw(ds);
             if (soft && !soft_fresh) soft_snapshot();
-            if (soft || fx) {
+            if (soft || fx || a2c) {
                 soft_ds = ds;
                 soft_ds.soft = soft;
                 soft_ds.fx = fx;
+                soft_ds.a2c = a2c;
             }
-            id<MTLRenderPipelineState> ps = get_pipeline(soft || fx ? soft_ds : ds);
+            id<MTLRenderPipelineState> ps = get_pipeline(soft || fx || a2c ? soft_ds : ds);
             if (!ps) {
                 col.skipped++;
                 continue;
@@ -2857,6 +2940,10 @@ void metal_flush(const RTConfig &rt, const MBatch &mb) {
                     [re setFragmentTexture:tex atIndex:k];
                     rec_tex[k] = tex;
                     rec_smp[k] = get_sampler(t, (u32)tex.mipmapLevelCount, ul, is_hd);
+                    if (getenv("GPU_PTRACE") && t.surf && tex.mipmapLevelCount > 1)
+                        LOG("ptrace   (surface %08x sampled: levels %u ul %u min_level %u max_level %u bias %.3f min %d mip %d)\n",
+                            t.surf_addr, (u32)tex.mipmapLevelCount, ul, t.min_level, t.max_level, u.bias[k], t.min_linear,
+                            t.mip_linear);
                     [re setFragmentSamplerState:rec_smp[k] atIndex:k];
                     // the LOD bias of a texture without mipmaps does nothing on the PICA (games leave any value);
                     // upscaled, it has levels: no bias then, or a positive one would pick the original level

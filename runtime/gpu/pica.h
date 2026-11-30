@@ -351,6 +351,9 @@ struct DrawState {
     // (not PICA state) set by the Metal backend: procedural effect variants (fsgen.cpp): 1 sand haze, 2 magic,
     // 3 the magic glow's emissive pass, 4 modern dust (metal.mm fx_draw)
     u8 fx = 0;
+    // (not PICA state) set by the Metal backend with MSAA: an alpha-tested cut-out (grass, hair, feathers) gives
+    // partial coverage at its edge instead of a hard cut (fsgen.cpp)
+    bool a2c = false;
 };
 
 // ---------------------------------------------------------------- global GPU state

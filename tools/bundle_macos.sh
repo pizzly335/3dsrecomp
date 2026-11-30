@@ -50,7 +50,7 @@ copy_game() {
   [ -f "$1/exefs/icon.bin" ] && mkdir -p "$2/exefs" && for x in icon banner logo; do [ -f "$1/exefs/$x.bin" ] && cp "$1/exefs/$x.bin" "$2/exefs/"; done
   tid=$(python3 -c "import json;print(json.load(open('$1/info.json'))['program_id'])")
   # shipped pipeline and vertex program lists, the profile
-  for f in pipelines.bin profile.txt vsprograms.bin soft_particles.txt procedural_sand.txt procedural_magic.txt soft_shadow.txt; do [ -f "games/$tid/$f" ] && cp -L "games/$tid/$f" "$2/"; done
+  for f in pipelines.bin profile.txt vsprograms.bin soft_particles.txt procedural_sand.txt procedural_magic.txt soft_shadow.txt bloom.txt vignette.txt; do [ -f "games/$tid/$f" ] && cp -L "games/$tid/$f" "$2/"; done
   [ -f "$3" ] && cp "$3" "$4"
   return 0
 }

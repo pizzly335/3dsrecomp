@@ -347,7 +347,7 @@ std::string fs_key(const DrawState &ds) {
     k.reserve(256);  // (most keys: one allocation)
     auto put = [&](u32 v) { k.append((const char *)&v, 4); };
     put(ds.need_shade | ds.wbuffer << 1 | (ds.scissor_mode == 1) << 2 | ds.depth_bits << 3 | ds.color_write << 9 |
-        hw_blend(ds) << 10 | ds.soft << 11 | (ds.fx & 7) << 12);
+        hw_blend(ds) << 10 | ds.soft << 11 | (ds.fx & 7) << 12 | ds.a2c << 15);
     if (!ds.need_shade) return k;
     for (int i = 0; i < 3; i++) {
         const TexUnitState &t = ds.tex[i];
@@ -469,8 +469,9 @@ std::string gen_fs_body(const DrawState &ds, const FsOptions &opt, bool &hwb_out
         g.f("FOut fs_main() {\n    FOut o;\n");
     } else {
     g.s = kCommonMSL;
-    g.f(fdep ? "struct FOut { float4 c [[color(0)]]; float d [[depth(any)]]; };\n"
-             : "struct FOut { float4 c [[color(0)]]; };\n");
+    const bool a2c = ds.a2c && ds.need_shade && ds.alpha_test && ds.alpha_func >= 4 && ds.alpha_func <= 7;
+    g.f("struct FOut { float4 c [[color(0)]];%s%s };\n", fdep ? " float d [[depth(any)]];" : "",
+        a2c ? " uint m [[sample_mask]];" : "");
     g.f("static inline uint rc(float f) { const float v = round(f * 255.0); return v > 0.0 ? (v >= 255.0 ? 255u : uint(v)) : 0u; }\n"
         "static inline uint4 tou(float4 c) { return uint4(round(saturate(c) * 255.0)); }\n"
         "static inline uint4 unpack(uint c) { return uint4(c & 255u, (c >> 8) & 255u, (c >> 16) & 255u, c >> 24); }\n"
@@ -501,6 +502,7 @@ std::string gen_fs_body(const DrawState &ds, const FsOptions &opt, bool &hwb_out
     if (ds.soft && ds.need_shade) g.f(", depth2d<float, access::read> sdep [[texture(8)]]");
     if ((ds.fx == 1 || ds.fx == 2 || ds.fx == 4) && ds.need_shade) g.f(", constant float4 &fxp [[buffer(3)]]");
     g.f("%s) {\n    FOut o;\n", hwb || !ds.need_shade ? "" : ", float4 dstc [[color(0)]]");
+    if (a2c) g.f("    o.m = 0xffffffffu;\n");
     }
     // depth
     g.f("    float zd = in.zw.x / in.zw.y * u.depth.x + u.depth.y;\n");
@@ -687,6 +689,11 @@ std::string gen_fs_body(const DrawState &ds, const FsOptions &opt, bool &hwb_out
             "      tx0 = uint4(uint3(saturate(rgb) * 255.0 + 0.5), uint(saturate(a) * 255.0 + 0.5)); }\n",
             coord, t.type == 3 ? " / tw" : "");
     }
+    if (ds.fx == 5 && !g.glsl && ds.need_tex[0] && !ds.tex[0].null_tex) {
+        // a screen vignette (vignette.txt): its opacity scaled (GPU_VIGNETTE, default 0.5)
+        static const float k = getenv("GPU_VIGNETTE") ? (float)atof(getenv("GPU_VIGNETTE")) : 0.5f;
+        g.f("    tx0.a = uint(float(tx0.a) * %.3f + 0.5);\n", k);
+    }
     if (ds.lighting) gen_lighting(g, ds.light);
     // texture combiners
     g.f("    uint4 outc = unpack(u.tevc.x), buf = unpack(u.tevc.y), nxt = unpack(u.tevc.z);\n");
@@ -716,7 +723,21 @@ std::string gen_fs_body(const DrawState &ds, const FsOptions &opt, bool &hwb_out
         if (t.upd_a) g.f("      nxt.a = outc.a;\n");
         g.f("    }\n");
     }
-    if (ds.alpha_test) g.f("    { const uint A = outc.a, B = u.misc.z; if (!(%s)) discard_fragment(); }\n", cmp_expr(ds.alpha_func));
+    if (ds.alpha_test && !g.glsl && ds.a2c && ds.alpha_func >= 4 && ds.alpha_func <= 7) {
+        // smooth cut-out edges with MSAA: the share of the pixel past the threshold (from how fast alpha changes
+        // across the pixel) becomes the share of its samples covered, in a pattern that varies per pixel
+        const bool greater = ds.alpha_func >= 6;
+        g.f("    { const float A = float(outc.a), B = float(u.misc.z) + %s;\n"
+            "      const float cov = saturate((%s) / max(fwidth(A), 1.0) + 0.5);\n"
+            "      const uint ns = get_num_samples(); const uint n = uint(round(cov * float(ns)));\n"
+            "      if (n == 0u) discard_fragment();\n"
+            "      const uint r = uint(in.pos.x) * 3u + uint(in.pos.y) * 5u;\n"
+            "      const uint full = (1u << ns) - 1u; const uint m0 = (1u << n) - 1u;\n"
+            "      o.m = ((m0 << (r %% ns)) | (m0 >> (ns - r %% ns))) & full; }\n",
+            ds.alpha_func == 5 || ds.alpha_func == 6 ? "0.5" : "-0.5", greater ? "A - B" : "B - A");
+    } else if (ds.alpha_test) {
+        g.f("    { const uint A = outc.a, B = u.misc.z; if (!(%s)) discard_fragment(); }\n", cmp_expr(ds.alpha_func));
+    }
     // GPU_SOFT_DEBUG=1: the fade as grey (white: drawn as the game does)
     if (soft) g.f(getenv("GPU_SOFT_DEBUG") ? "    outc = uint4(uint3(255.0 * sfade), max(outc.a, 160u));\n"
                                            : "    outc.a = uint(float(outc.a) * sfade + 0.5);\n");
@@ -775,6 +796,7 @@ DrawState decode_key(const std::string &k) {
     ds.color_write = w >> 9 & 1;
     ds.soft = w >> 11 & 1;
     ds.fx = w >> 12 & 7;
+    ds.a2c = w >> 15 & 1;
     if (!ds.need_shade) {
         ds.logic_op = (w >> 10 & 1) ? 3 : 0;  // reproduces hw_blend()
         return ds;

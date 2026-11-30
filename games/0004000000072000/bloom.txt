@@ -1,0 +1,3 @@
+# Modern bloom (runtime/gpu/metal.mm bloom_surface): the battle glow texture, put through a highlight curve.
+# <hex guest address> <width> <height>
+18412000 128 128   battle glow (a blurred copy of the frame, added back by the final post draw)

@@ -1,0 +1,2 @@
+# Screen vignette (runtime/gpu/fsgen.cpp DrawState::fx 5): its opacity is scaled by GPU_VIGNETTE (default 0.5).
+33757f360ea76378  32x32 corner gradient: the battle vignette, drawn after the glow

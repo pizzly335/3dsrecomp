@@ -4,6 +4,7 @@ Guest registers are C locals r0..r14, flags nf/zf/cf/vf (0/1), qf (sticky satura
 VFP single registers s0..s31 (float locals), FPSCR in fpsr. A write to r15 sets tpc and makes the
 instruction a jump. Memory goes through RD8/16/32/64 and WR8/16/32/64 (runtime/cpu.h).
 """
+import struct
 from .ins import Ins, B, CALL, ICALL, JMP, SVC, UDF
 
 
@@ -677,8 +678,19 @@ def decode_vfp_dp(i, w):
     opc2 = Vn
     opc3 = (w >> 6) & 3
     if opc3 & 1 == 0:
-        i.kind = UDF
-        i.note = 'vmov imm (VFPv3)'
+        # VMOV (immediate) is VFPv3: the 3DS's ARM11 has VFPv2 and never runs it, but community code patches (the
+        # Fire Emblem 60 fps patches) use it, tested on emulators. Expanded as VFPExpandImm does.
+        imm8 = (Vn << 4) | Vm
+        sa, sb, low = (imm8 >> 7) & 1, (imm8 >> 6) & 1, imm8 & 0x3F
+        if dbl:
+            bits = sa << 63 | (sb ^ 1) << 62 | (0xFF if sb else 0) << 54 | low << 48
+            val = struct.unpack('<d', struct.pack('<Q', bits))[0]
+            i.code.append(put(d, '%s' % val.hex()))
+        else:
+            bits = sa << 31 | (sb ^ 1) << 30 | (0x1F if sb else 0) << 25 | low << 19
+            val = struct.unpack('<f', struct.pack('<I', bits))[0]
+            i.code.append(put(d, '%sf' % val.hex()))
+        i.note = 'vmov' + tag + ' #' + repr(val) + ' (VFPv3)'
         return
     if opc2 == 0:
         if opc3 == 1:

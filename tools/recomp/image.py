@@ -31,6 +31,11 @@ class Image:
         def seg(name, cs, writable):
             off = cs['addr'] - base
             return Segment(name, cs['addr'], bytearray(code[off:off + cs['size']]), cs['size'], writable)
+        # the loader maps whole pages: code patches (60 fps patches, IPS code caves) may put code in the text
+        # segment's last page, past its size; then the segment runs to the page end
+        pend = (t['size'] + 0xFFF) & ~0xFFF
+        if any(code[t['size']:min(pend, len(code))]):
+            t = dict(t, size=pend)
         self.text = seg('text', t, False)
         self.rodata = seg('rodata', r, False)
         self.data = seg('data', d, True)

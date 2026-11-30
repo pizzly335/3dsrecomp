@@ -28,7 +28,9 @@ kernel void k_rot(texture2d<float, access::read> src [[texture(0)]], device uint
     if (gid.x >= p.y || gid.y >= p.x) return;
     const uint row = ((p.z & 1) ? p.y - 1 - gid.x : gid.x) + p.w;
     const uint col = p.x - 1 - gid.y;
-    const uint4 b = uint4(round(saturate(src.read(uint2(col, row))) * 255.0));
+    // (dithered below half a step: 8-bit values come out unchanged, finer ones as a fine pattern instead of bands)
+    const float dz = fract(52.9829189 * fract(0.06711056 * float(col) + 0.00583715 * float(row))) - 0.5;
+    const uint4 b = uint4(clamp(round(saturate(src.read(uint2(col, row))) * 255.0 + dz * 0.98), 0.0, 255.0));
     uint a = b.a;
     if (p.z & 2) {  // black keyed out; what was drawn translucent over a background (now hidden) more opaque
         a = min(255u, a * 17u / 10u);
@@ -321,4 +323,16 @@ kernel void k_shadow_blur(texture2d<float, access::read> i [[texture(0)]], textu
         w += g;
     }
     o.write(s / w, gid);
+}
+
+// modern bloom (metal.mm bloom_surface): the game's glow texture is a blurred copy of the whole frame, added back
+// (haze). Here only what is brighter than a threshold glows; a uniform lift keeps the overall exposure.
+// p: x threshold, y gain over it, z lift, w (unused)
+kernel void k_bloom_curve(texture2d<float, access::read> i [[texture(0)]], texture2d<float, access::write> o [[texture(1)]],
+                          constant float4 &p [[buffer(0)]], uint2 gid [[thread_position_in_grid]]) {
+    if (gid.x >= o.get_width() || gid.y >= o.get_height()) return;
+    const float4 c = i.read(gid);
+    const float l = max(c.r, max(c.g, c.b));
+    const float k = max(l - p.x, 0.0) / max(l, 1e-4) * p.y;  // (keeps the hue)
+    o.write(float4(c.rgb * k + p.z, c.a), gid);
 }
