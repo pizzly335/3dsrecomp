@@ -1,10 +1,14 @@
 // gsp::Gpu: GPU access rights, the interrupt relay queue, GX commands and framebuffer swaps.
 // GX commands run asynchronously on the GPU (host main) thread, which signals their interrupts.
+#include <atomic>
 #include <condition_variable>
+#include <mutex>
 #include <deque>
 #include <sys/stat.h>
+#include <vector>
 
 #include "../gpu_iface.h"
+#include "../gpu/gpu.h"  // (gpu::flush, for dumps)
 #include "../service.h"
 #include "services.h"
 
@@ -111,11 +115,35 @@ static u32 va2pa(u32 va) { return mem::vaddr_to_paddr(va); }
 
 GxStats gx_stats;
 
-// ---- GX dumps for the GPU replay tool: RECOMP_DUMP=<frame> dumps the GX work of that frame
+// ---- GX dumps for the GPU replay tool (tools/gpu_test/replay.cpp): RECOMP_DUMP=<frame> dumps the GX work of that
+// frame and the next RECOMP_DUMP_FRAMES - 1 (default 3 in all, so the frame's own display transfer is included) into
+// <RECOMP_DUMP_DIR or .>/dump_<frame>/: guest memory and GPU state at its first GX command (the GPU's render targets
+// written back first), then every GX command in ops.txt, with what the CPU gave the GPU meanwhile (the ranges the
+// game flushes from its cache, DMA results and the command lists themselves) as `write` lines whose bytes are in
+// data.bin, so a replay sees the same memory as the game's GPU did.
 static u64 dump_frame = ~0ull, cur_frame;
 static int dump_state, dump_frames_left;  // 0 idle, 1 armed (waiting for first op), 2 recording
-static FILE *dump_ops;
+static FILE *dump_ops, *dump_data;
+static u64 dump_data_off;
+static int dump_xfers;  // display transfers so far (the replay numbers its -t images the same way)
+// Not every CPU write the GPU sees is reported (flushed): before each GX command, the pages of FCRAM and VRAM that
+// changed since the last one are recorded too, against a shadow copy that is refreshed after each command (so what the
+// GPU itself writes is not recorded as the CPU's)
+static std::vector<u8> dump_shadow;
+static void dump_shadow_take() {
+    dump_shadow.resize((size_t)mem::LINEAR_SIZE + mem::VRAM_SIZE);
+    memcpy(dump_shadow.data(), gptr(mem::LINEAR_BASE), mem::LINEAR_SIZE);
+    memcpy(dump_shadow.data() + mem::LINEAR_SIZE, gptr(mem::VRAM_BASE), mem::VRAM_SIZE);
+}
 static std::string dump_dir;
+
+static void dump_bytes(u32 va, u32 size) {  // a `write` line: these bytes at this physical address, before the next op
+    const u32 pa = mem::vaddr_to_paddr(va);
+    if (!pa || !size || !dump_data) return;
+    fwrite(gptr(va), 1, size, dump_data);
+    fprintf(dump_ops, "write %x %x %llx\n", pa, size, (unsigned long long)dump_data_off);
+    dump_data_off += size;
+}
 
 static void dump_write(const std::string &path, u32 va, u32 size) {
     FILE *f = fopen(path.c_str(), "wb");
@@ -124,24 +152,68 @@ static void dump_write(const std::string &path, u32 va, u32 size) {
     fclose(f);
 }
 
+static void dump_changed_pages() {
+    constexpr u32 PG = 4096;
+    auto scan = [](u32 base, u32 size, u8 *sh) {
+        for (u32 o = 0; o < size;) {
+            if (!memcmp(gptr(base + o), sh + o, PG)) {
+                o += PG;
+                continue;
+            }
+            u32 e = o + PG;
+            while (e < size && memcmp(gptr(base + e), sh + e, PG)) e += PG;
+            dump_bytes(base + o, e - o);
+            memcpy(sh + o, gptr(base + o), e - o);
+            o = e;
+        }
+    };
+    scan(mem::LINEAR_BASE, mem::LINEAR_SIZE, dump_shadow.data());
+    scan(mem::VRAM_BASE, mem::VRAM_SIZE, dump_shadow.data() + mem::LINEAR_SIZE);
+}
+
 static void dump_begin() {
-    dump_dir = "dump_" + std::to_string(cur_frame);
+    const char *root = getenv("RECOMP_DUMP_DIR");
+    dump_dir = (root ? std::string(root) + "/" : std::string()) + "dump_" + std::to_string(cur_frame);
     mkdir(dump_dir.c_str(), 0755);
+    gpu::flush();  // the render targets' GPU copies into guest memory first
     dump_write(dump_dir + "/fcram.bin", mem::LINEAR_BASE, mem::LINEAR_SIZE);
     dump_write(dump_dir + "/vram.bin", mem::VRAM_BASE, mem::VRAM_SIZE);
+    dump_shadow_take();
     gpu::save_state((dump_dir + "/gpustate.bin").c_str());
     dump_ops = fopen((dump_dir + "/ops.txt").c_str(), "w");
+    dump_data = fopen((dump_dir + "/data.bin").c_str(), "wb");
+    dump_data_off = 0;
+    dump_xfers = 0;
     dump_state = 2;
-    dump_frames_left = 3;  // this frame and the next two, so the frame's own display transfer is included
+    const char *nf = getenv("RECOMP_DUMP_FRAMES");
+    dump_frames_left = nf ? std::max(1, atoi(nf)) : 3;
     LOG("[gsp] dumping frame %llu to %s\n", (unsigned long long)cur_frame, dump_dir.c_str());
+}
+
+static std::atomic<u64> dump_request{0};  // (gsp_request_dump: the frame to dump, + 1)
+static std::string dump_request_dir;
+static std::mutex dump_request_mtx;
+void gsp_request_dump(const std::string &dir) {
+    {
+        std::lock_guard<std::mutex> lk(dump_request_mtx);
+        dump_request_dir = dir;
+    }
+    dump_request = cur_frame + 2;
 }
 
 void gsp_frame_boundary() {
     cur_frame++;
+    if (const u64 r = dump_request.load(); r && dump_state == 0 && cur_frame + 1 >= r) {  // (F10)
+        dump_request = 0;
+        std::lock_guard<std::mutex> lk(dump_request_mtx);
+        setenv("RECOMP_DUMP_DIR", dump_request_dir.c_str(), 1);
+        dump_frame = cur_frame;
+    }
     if (dump_frame == ~0ull) {
         const char *d = getenv("RECOMP_DUMP");
         dump_frame = d ? strtoull(d, nullptr, 10) : ~1ull;
     }
+    if (dump_state == 2 && dump_frames_left > 1) fprintf(dump_ops, "vblank\n");  // (frame boundaries, for the replay)
     if (dump_state == 2 && --dump_frames_left == 0) {
         for (int s = 0; s < 2; s++) {
             FramebufferInfo f = gsp_framebuffer(s);
@@ -149,6 +221,9 @@ void gsp_frame_boundary() {
                     f.format);
         }
         fclose(dump_ops);
+        if (dump_data) fclose(dump_data);
+        dump_data = nullptr;
+        std::vector<u8>().swap(dump_shadow);
         dump_state = 0;
         LOG("[gsp] dump done\n");
     }
@@ -174,9 +249,14 @@ void gsp_process_gx() {
         } finished;
         std::vector<Irq> irqs;
         if (dump_state == 1) dump_begin();
+        if (dump_state == 2 && (c[0] & 0xFF) <= 0x04) dump_changed_pages();
         if (dump_state == 2) {
             switch (c[0] & 0xFF) {
-            case 1: fprintf(dump_ops, "cmdlist %x %x\n", va2pa(c[1]), c[2]); break;
+            case 1:
+                dump_bytes(c[1], c[2]);
+                fprintf(dump_ops, "cmdlist %x %x\n", va2pa(c[1]), c[2]);
+                break;
+            case 0xFF: dump_bytes(c[1], c[2]); break;
             case 2:
                 if (c[1]) fprintf(dump_ops, "fill %x %x %x %x\n", va2pa(c[1]), va2pa(c[1]) + (c[3] - c[1]), c[2], c[7] & 0xFFFF);
                 if (c[4]) fprintf(dump_ops, "fill %x %x %x %x\n", va2pa(c[4]), va2pa(c[4]) + (c[6] - c[4]), c[5], c[7] >> 16);
@@ -188,6 +268,7 @@ void gsp_process_gx() {
         switch (c[0] & 0xFF) {
         case 0x00:  // RequestDma(src, dst, size)
             memmove(gptr(c[2]), gptr(c[1]), c[3]);
+            if (dump_state == 2) dump_bytes(c[2], c[3]);
             if (u32 pa = va2pa(c[2])) gpu::invalidate_memory(pa, c[3]);
             irqs.push_back(DMA);
             break;
@@ -211,6 +292,30 @@ void gsp_process_gx() {
         case 0x03:  // DisplayTransfer
             gx_stats.transfers++;
             gpu::display_transfer(va2pa(c[1]), va2pa(c[2]), c[3], c[4], c[5]);
+            if (dump_state == 2) {
+                // the live result of a transfer to a linear image (a screen), at full resolution, as
+                // live_xfer<N>.ppm: what `gpu_replay -t` writes as out_xfer<N>_hires.png, to check a replay
+                const int n = dump_xfers++;
+                const u32 *px;
+                int w, h;
+                const u32 lines = (c[4] >> 16) >> (((c[5] >> 24) & 3) == 2 ? 1 : 0);
+                if (!(c[5] & 2) && !(c[5] & 0x20)) {
+                    gpu::flush();
+                    if (gpu::get_display_image_for(va2pa(c[2]), 0, lines, &px, &w, &h))
+                        if (FILE *f = fopen((dump_dir + "/live_xfer" + std::to_string(n) + ".ppm").c_str(), "wb")) {
+                            fprintf(f, "P6\n%d %d\n255\n", w, h);
+                            std::vector<u8> row((size_t)w * 3);
+                            for (int y = 0; y < h; y++) {
+                                for (int x = 0; x < w; x++) {
+                                    const u32 v = px[(size_t)y * w + x];
+                                    row[x * 3] = v & 255, row[x * 3 + 1] = v >> 8 & 255, row[x * 3 + 2] = v >> 16 & 255;
+                                }
+                                fwrite(row.data(), 1, row.size(), f);
+                            }
+                            fclose(f);
+                        }
+                }
+            }
             irqs.push_back(PPF);
             break;
         case 0x04:  // TextureCopy
@@ -225,6 +330,7 @@ void gsp_process_gx() {
         default:
             LOG("[gsp] unknown GX command %08x\n", c[0]);
         }
+        if (dump_state == 2 && (c[0] & 0xFF) <= 0x04) dump_shadow_take();  // (what the GPU wrote is not the CPU's)
         if (irqs.empty()) continue;  // (nothing to tell the game: the kernel is left alone)
         Lock lk(kmutex);
         if ((c[0] & 0xFF) == 0x04) {

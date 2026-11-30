@@ -7,12 +7,14 @@
 #include <algorithm>
 #include <cmath>
 #include <ctime>
+#include <filesystem>
 #include <functional>
 #include <map>
 #include <string>
 #include <vector>
 
 #include "audio_iface.h"
+#include "awakening.h"
 #include "cloud.h"
 #include "freecam.h"
 #include "gpu_iface.h"
@@ -23,6 +25,7 @@
 #include "swkbd.h"
 #include "text.h"
 #include "touch.h"
+extern "C" int g_gpu_ao, g_gpu_smooth;  // (gpu/hw.cpp)
 
 namespace kernel {
 std::string save_root();  // (kernel.h clashes with MacTypes.h)
@@ -296,6 +299,13 @@ std::vector<Row> rows(Page p) {
         r.push_back({"Texture filtering", s.aniso > 1 ? std::to_string(s.aniso) + "× anisotropic" : "Standard",
                      s.aniso != aniso_at_launch ? "Applies after a restart." : "",
                      [&s](int d) { cycle(s.aniso, {1, 2, 4, 8, 16}, d); }});
+        if (std::filesystem::exists(g_game.dir + "/hdtextures"))
+            r.push_back({"HD UI & fonts", onoff(s.hd_textures),
+                         "Draws dialogue, buttons, headers, banners and numbers with crisp 4× vector UI & fonts.",
+                         [&s](int) {
+                             s.hd_textures = !s.hd_textures;
+                             gpu::set_hd_textures(s.hd_textures);
+                         }});
         if (gpu::texture_filter_count() > 1)
             r.push_back({"Upscale textures", gpu::texture_filter_name(s.tex_filter),
                          "Sharpens the game's small textures: Sharp for crisp cartoon edges, Smooth for softer art.",
@@ -320,6 +330,38 @@ std::vector<Row> rows(Page p) {
                          s.layout = (s.layout + d + n) % n;
                          frontend_set_layout(s.layout);
                      }});
+        if (awakening::active())
+            r.push_back({"16:9 top screen", onoff(s.widescreen),
+                         "Widens top-screen 3D cameras (map, battles, cutscenes) to true 16:9 without stretching.",
+                         [&s](int) {
+                             s.widescreen = !s.widescreen;
+                             frontend_set_widescreen(s.widescreen);
+                         }});
+        r.push_back({"Ambient occlusion", s.ambient_occlusion ? "On" : "Off",
+                     "Soft shadows where 3D surfaces meet (folds, under arms, feet on the ground), from the depth buffer. "
+                     "Not on the HUD or menus.",
+                     [&s](int) {
+                         s.ambient_occlusion = !s.ambient_occlusion;
+                         g_gpu_ao = s.ambient_occlusion;
+                     }});
+        r.push_back({"Model smoothing", s.model_smoothing ? "On" : "Off",
+                     "Rounder outlines on 3D characters: their triangles are split and bent along the surface (scenery, "
+                     "sprites and the HUD are left as they are).",
+                     [&s](int) {
+                         s.model_smoothing = !s.model_smoothing;
+                         g_gpu_smooth = s.model_smoothing;
+                     }});
+        if (awakening::active()) {
+            static const std::vector<std::string> glow_names = {"Sharp", "Soft (3DS)", "Off"};
+            static const char *glow_help[] = {
+                "The game's battle glow, drawn from the full-resolution frame: no ghosting.",
+                "The glow as the 3DS draws it, from a 1x copy of the frame: softer, with a faint double image.",
+                "No glow pass (the community anti-ghosting cheat): sharpest, but darker. Takes effect from the next battle."};
+            r.push_back({"Battle glow", glow_names[s.battle_glow], glow_help[s.battle_glow], [&s](int d) {
+                             cycle(s.battle_glow, {0, 1, 2}, d);
+                             awakening::apply_battle_glow();
+                         }});
+        }
         {
             static const std::vector<std::string> pip_names = {"Off", "When it changes", "Always"},
                                                    corners = {"Top right", "Top left", "Bottom right", "Bottom left"},
@@ -368,6 +410,10 @@ std::vector<Row> rows(Page p) {
                      s.speed == 100 ? "The 3DS's own pace (60 screen refreshes a second)."
                                     : "Everything runs at this pace, music included.",
                      [&s](int d) { cycle(s.speed, {50, 75, 100, 150, 200, 300}, d); }});
+        if (awakening::active())
+            r.push_back({"Battle speed", std::to_string(s.battle_speed) + "%",
+                         "Speeds up 3D combat animations while keeping tactical map and menus at normal pace.",
+                         [&s](int d) { cycle(s.battle_speed, {100, 125, 150, 200}, d); }});
         r.push_back({"Frame rate counter", onoff(s.show_fps), "", [&s](int) { s.show_fps = !s.show_fps; }});
         r.push_back({"Volume", s.volume ? std::to_string(s.volume) + "%" : "Muted", "", [&s](int d) {
                          s.volume = std::clamp(s.volume + d * 10, 0, 100);
@@ -831,6 +877,14 @@ bool handle_event(const SDL_Event &ev) {
         else toggle();
         return true;
     }
+    if (open_ && pad &&
+        (ev.gbutton.button == SDL_GAMEPAD_BUTTON_START || ev.gbutton.button == SDL_GAMEPAD_BUTTON_BACK)) {
+        SDL_Gamepad *gp = SDL_GetGamepadFromID(ev.gbutton.which);
+        if (gp && SDL_GetGamepadButton(gp, SDL_GAMEPAD_BUTTON_START) && SDL_GetGamepadButton(gp, SDL_GAMEPAD_BUTTON_BACK)) {
+            toggle();
+            return true;
+        }
+    }
     if (!open_) return false;
     if (key) {
         switch (ev.key.scancode) {
@@ -1031,8 +1085,22 @@ void draw() {
             const float bh = std::max(view * view / total, 24 * l.k), by = l.y + (view - bh) * lv.scroll / max_scroll;
             fill(std::min(l.x + l.w + 16 * l.k, ow - 6 * l.k), by, 3 * l.k, bh, {255, 255, 255, 70});
         }
-        const char *hint = touch::enabled() ? "Drag to scroll   ·   tap ‹ or › to change a value"
-                                            : "↑↓ choose   ←→ change   Return select   Esc back";
+        const char *hint = "↑↓ choose   ←→ change   Return select   Esc back";
+        if (touch::enabled()) {
+            hint = "Drag to scroll   ·   tap ‹ or › to change a value";
+        } else {
+            int np = 0;
+            SDL_JoystickID *ids = SDL_GetGamepads(&np);
+            if (ids && np > 0) {
+                SDL_Gamepad *gp = SDL_GetGamepadFromID(ids[0]);
+                const SDL_GamepadType gt = gp ? SDL_GetGamepadType(gp) : SDL_GAMEPAD_TYPE_STANDARD;
+                if (gt == SDL_GAMEPAD_TYPE_PS5 || gt == SDL_GAMEPAD_TYPE_PS4 || gt == SDL_GAMEPAD_TYPE_PS3)
+                    hint = "↑↓ choose   ←→ change   ○ select   × back   ·   PS or Create+Options menu";
+                else
+                    hint = "↑↓ choose   ←→ change   East (A) select   South (B) back   ·   Select+Start menu";
+            }
+            SDL_free(ids);
+        }
         const Text &ht = text(hint, 13 * l.k, grey);
         const float hint_y = touch::enabled() ? l.bottom + (30 * l.k - ht.h) / 2 : l.bottom + 70 * l.k - 34 * l.k;
         put(ht, (ow - ht.w) / 2, hint_y);

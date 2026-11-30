@@ -6,6 +6,7 @@
 
 #include <cstdarg>
 #include <cstdio>
+#include <cstdlib>
 
 namespace gpu {
 
@@ -346,7 +347,7 @@ std::string fs_key(const DrawState &ds) {
     k.reserve(256);  // (most keys: one allocation)
     auto put = [&](u32 v) { k.append((const char *)&v, 4); };
     put(ds.need_shade | ds.wbuffer << 1 | (ds.scissor_mode == 1) << 2 | ds.depth_bits << 3 | ds.color_write << 9 |
-        hw_blend(ds) << 10);
+        hw_blend(ds) << 10 | ds.soft << 11 | (ds.fx & 3) << 12);
     if (!ds.need_shade) return k;
     for (int i = 0; i < 3; i++) {
         const TexUnitState &t = ds.tex[i];
@@ -479,6 +480,12 @@ std::string gen_fs_body(const DrawState &ds, const FsOptions &opt, bool &hwb_out
         "    if (absm) { r = two ? abs(r) : max(r, 0.0); const float fl = floor(r * 256.0); idx = uint(clamp(fl, 0.0, 255.0)); delta = r * 256.0 - float(idx); }\n"
         "    else { const float fl = floor(r * 128.0); const int si = int(clamp(fl, -128.0, 127.0)); delta = r * 128.0 - float(si); idx = uint(si) & 255u; }\n"
         "    const float2 e = lut[s * 256 + idx]; return e.x + e.y * delta; }\n");
+    if (ds.fx && ds.need_shade)
+        g.f("static inline float fx_h(float2 p) { return fract(sin(dot(p, float2(127.1, 311.7))) * 43758.5453); }\n"
+            "static inline float fx_n(float2 p) { const float2 i = floor(p); float2 f = fract(p); f = f * f * (3.0 - 2.0 * f);\n"
+            "    return mix(mix(fx_h(i), fx_h(i + float2(1, 0)), f.x), mix(fx_h(i + float2(0, 1)), fx_h(i + float2(1, 1)), f.x), f.y); }\n"
+            "static inline float fx_fbm(float2 p) { float s = 0.0, a = 0.5;\n"
+            "    for (int i = 0; i < 5; i++) { s += a * fx_n(p); p = p * 2.03 + float2(1.7, 9.2); a *= 0.5; } return s / 0.96875; }\n");
     // parameters
     g.f("fragment FOut fs_main(VOut in [[stage_in]], constant Uni &u [[buffer(0)]]");
     if (ds.need_shade && ds.lighting) g.f(", device const float2 *lut [[buffer(1)]]");
@@ -491,6 +498,8 @@ std::string gen_fs_body(const DrawState &ds, const FsOptions &opt, bool &hwb_out
         }
     if (cube)
         for (int f = 1; f < 6; f++) g.f(", texture2d<float> f%d [[texture(%d)]]", f, 2 + f);
+    if (ds.soft && ds.need_shade) g.f(", depth2d<float, access::read> sdep [[texture(8)]]");
+    if (ds.fx && ds.need_shade) g.f(", constant float4 &fxp [[buffer(3)]]");
     g.f("%s) {\n    FOut o;\n", hwb || !ds.need_shade ? "" : ", float4 dstc [[color(0)]]");
     }
     // depth
@@ -498,6 +507,22 @@ std::string gen_fs_body(const DrawState &ds, const FsOptions &opt, bool &hwb_out
     if (ds.wbuffer) g.f("    zd *= in.zw.y;\n");
     g.f("    zd = zd > 0.0 ? min(zd, 1.0) : 0.0;\n");
     if (fdep) g.f("    o.d = float(uint(zd * u.rt.w)) * u.depth.z;\n");
+    const bool soft = ds.soft && ds.need_shade && !g.glsl;
+    if (soft) {
+        // soft particles: a camera-facing sprite fades out where the scene behind it (sdep: the pass's depth so far)
+        // comes within a fraction of its distance (1 / (1 - depth) is proportional to the distance, as in the AO).
+        // Not for sprites lying on a surface (decals): their distance changes across the screen, a sprite facing the
+        // camera's does not; nor for flat 2D (w = 1) drawn into the scene.
+        static const float range = getenv("GPU_SOFT_RANGE") ? (float)atof(getenv("GPU_SOFT_RANGE")) : 0.2f;
+        g.f("    float sfade = 1.0;\n"
+            "    { const float lf = 1.0 / max(1.0 - in.pos.z, 1e-5);\n"
+            "      const float tilt = length(float2(dfdx(lf), dfdy(lf))) / lf * u.rt.z;\n"
+            "      const float ds_ = sdep.read(uint2(in.pos.xy));\n"
+            "      const float gap = (1.0 / max(1.0 - ds_, 1e-5) - lf) / lf;\n"
+            "      const float face = (1.0 - smoothstep(0.002, 0.005, tilt)) * step(1e-3, abs(in.zw.y - 1.0));\n"
+            "      sfade = mix(1.0, smoothstep(0.0, %.4f, gap), face); }\n",
+            range);
+    }
     if (ds.scissor_mode == 1)
         g.f("    { const float2 pp = floor(in.pos.xy / u.rt.z); const int px = int(pp.x), py = int(u.rt.y) - 1 - int(pp.y);\n"
             "      if (px >= u.scissor.x && px < u.scissor.z && py >= u.scissor.y && py < u.scissor.w) discard_fragment(); }\n");
@@ -574,6 +599,42 @@ std::string gen_fs_body(const DrawState &ds, const FsOptions &opt, bool &hwb_out
         else
             g.f("      tx%d = tou(sv); }\n", i);
     }
+    if (ds.fx == 1 && !g.glsl && ds.need_tex[0] && !ds.tex[0].null_tex) {
+        // procedural sand haze: the game's texture gives where the sand is (its alpha, a soft cloud); the detail is
+        // made here at screen resolution and moves: sheets of sand (domain-warped noise drifting with the wind, in
+        // the texture's space so they stay on the cloud) and grains (two layers of small motion-blurred dots blown
+        // across the screen). fxp: x time (s), yz wind direction on screen, w grain amount.
+        const TexUnitState &t = ds.tex[0];
+        const char *coord = t.coord == 0 ? "c0" : t.coord == 1 ? "c1" : "c2";
+        g.f("    { const float T = fxp.x; const float2 wd = fxp.yz, wn = float2(-wd.y, wd.x);\n"
+            "      const float2 uv = %s%s;\n"
+            "      const float dens = float(tx0.a) / 255.0;\n"
+            // sheets: noise on the cloud, warped, and streaks stretched along the wind in screen space, drifting
+            "      const float2 q = uv * 7.0;\n"
+            "      const float2 wq = float2(fx_fbm(q + float2(T * 0.05, 0.0)), fx_fbm(q + float2(3.1, 7.7) - float2(0.0, T * 0.04)));\n"
+            "      const float n = fx_fbm(q * 1.7 + (wq - 0.5) * 2.4);\n"
+            "      const float2 p = in.pos.xy / u.rt.z;\n"
+            "      const float2 sp = float2(dot(p, wd) - T * 60.0, dot(p, wn));\n"
+            "      const float st = fx_fbm(float2(sp.x / 70.0, sp.y / 5.0) + (wq - 0.5) * 1.5);\n"
+            // (each factor averages 1: the haze keeps its overall density, so the scene its brightness)
+            "      float a = saturate(dens * max(0.0, 1.0 + 1.6 * (n - 0.5)) * max(0.0, 1.0 + 1.6 * (st - 0.5)));\n"
+            // grains: three layers (fine and many, medium, few large and fast), motion-blurred along the wind
+            "      float gr = 0.0;\n"
+            "      for (int L = 0; L < 3; L++) {\n"
+            "        const float cs = L == 0 ? 4.0 : L == 1 ? 9.0 : 20.0, spd = L == 0 ? 120.0 : L == 1 ? 170.0 : 260.0;\n"
+            "        const float prob = L == 0 ? 0.40 : L == 1 ? 0.25 : 0.12, bright = L == 0 ? 0.45 : L == 1 ? 0.75 : 1.0;\n"
+            "        const float2 g2 = float2(dot(p, wd) - T * spd, dot(p, wn)) / cs; const float2 ci = floor(g2), f = g2 - ci;\n"
+            "        const float r = fx_h(ci + float2(17.0 * float(L), 3.0));\n"
+            "        if (r < prob) {\n"
+            "          const float2 d = (f - (float2(fx_h(ci + 1.3), fx_h(ci + 7.1)) * 0.4 + 0.3)) * cs;\n"
+            "          const float sz = (L == 0 ? 0.25 : L == 1 ? 0.4 : 0.6) * (0.6 + 0.8 * fx_h(ci + 4.4));\n"
+            "          const float len = (L == 0 ? 2.0 : L == 1 ? 3.0 : 4.5) * sz;\n"
+            "          gr = max(gr, exp(-d.y * d.y / (sz * sz) - d.x * d.x / (len * len)) * bright * (0.4 + 0.6 * fx_h(ci + 9.9))); }\n"
+            "      }\n"
+            "      a = max(a, gr * fxp.w * smoothstep(0.02, 0.2, dens));\n"
+            "      tx0.a = uint(saturate(a) * 255.0 + 0.5); }\n",
+            coord, t.type == 3 ? " / tw" : "");
+    }
     if (ds.lighting) gen_lighting(g, ds.light);
     // texture combiners
     g.f("    uint4 outc = unpack(u.tevc.x), buf = unpack(u.tevc.y), nxt = unpack(u.tevc.z);\n");
@@ -604,6 +665,9 @@ std::string gen_fs_body(const DrawState &ds, const FsOptions &opt, bool &hwb_out
         g.f("    }\n");
     }
     if (ds.alpha_test) g.f("    { const uint A = outc.a, B = u.misc.z; if (!(%s)) discard_fragment(); }\n", cmp_expr(ds.alpha_func));
+    // GPU_SOFT_DEBUG=1: the fade as grey (white: drawn as the game does)
+    if (soft) g.f(getenv("GPU_SOFT_DEBUG") ? "    outc = uint4(uint3(255.0 * sfade), max(outc.a, 160u));\n"
+                                           : "    outc.a = uint(float(outc.a) * sfade + 0.5);\n");
     if (ds.fog)
         g.f("    { const float fi = (%s) * 128.0; const float fl = clamp(floor(fi), 0.0, 127.0); const uint ii = uint(fl);\n"
             "      const float2 fe = fogl[ii]; const float ff = clamp(fe.x + fe.y * (fi - fl), 0.0, 1.0);\n"
@@ -654,6 +718,8 @@ DrawState decode_key(const std::string &k) {
     ds.scissor_mode = (w >> 2 & 1) ? 1 : 0;
     ds.depth_bits = w >> 3 & 63;
     ds.color_write = w >> 9 & 1;
+    ds.soft = w >> 11 & 1;
+    ds.fx = w >> 12 & 3;
     if (!ds.need_shade) {
         ds.logic_op = (w >> 10 & 1) ? 3 : 0;  // reproduces hw_blend()
         return ds;

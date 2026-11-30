@@ -116,6 +116,20 @@ else()
   target_compile_definitions(${APP} PRIVATE RECOMP_GAME="${GAME}")
 endif()
 target_include_directories(${APP} PRIVATE runtime)
+# Metal shader sources (runtime/gpu/shaders/*.metal), embedded as string literals at build time: the backend
+# compiles them at run time (no Metal toolchain needed), some joined with generated code
+file(GLOB MSL_SRC CONFIGURE_DEPENDS runtime/gpu/shaders/*.metal)
+set(MSL_INC)
+foreach(f ${MSL_SRC})
+  get_filename_component(n ${f} NAME)
+  set(o ${CMAKE_BINARY_DIR}/gen/msl/${n}.inc)
+  add_custom_command(OUTPUT ${o}
+    COMMAND ${CMAKE_COMMAND} -DIN=${f} -DOUT=${o} -P ${CMAKE_SOURCE_DIR}/tools/embed_text.cmake
+    DEPENDS ${f} ${CMAKE_SOURCE_DIR}/tools/embed_text.cmake VERBATIM)
+  list(APPEND MSL_INC ${o})
+endforeach()
+target_sources(${APP} PRIVATE ${MSL_INC})
+target_include_directories(${APP} PRIVATE ${CMAKE_BINARY_DIR}/gen/msl)
 target_compile_options(${APP} PRIVATE -O2 -g -Wall -Wno-unused-function -Wno-unused-variable)
 if(CMAKE_SYSTEM_NAME STREQUAL "iOS")
   # iPhone and iPad (cmake -DCMAKE_SYSTEM_NAME=iOS -DCMAKE_OSX_SYSROOT=iphoneos or iphonesimulator): SDL3 built as
@@ -134,7 +148,7 @@ if(CMAKE_SYSTEM_NAME STREQUAL "iOS")
                         "-framework AudioToolbox")
 elseif(APPLE)
   find_package(SDL3 REQUIRED CONFIG)
-  target_link_libraries(${APP} PRIVATE SDL3::SDL3 "-framework Metal" "-framework Foundation" "-framework AppKit" "-framework CoreText" "-framework CoreVideo" "-framework AudioToolbox" "-Wl,-export_dynamic")
+  target_link_libraries(${APP} PRIVATE SDL3::SDL3 compression "-framework Metal" "-framework Foundation" "-framework AppKit" "-framework CoreText" "-framework CoreVideo" "-framework AudioToolbox" "-Wl,-export_dynamic")
 else()
   # Linux: the executable's symbols are exported (-rdynamic) for game modules, lazily recompiled code and the
   # thread dumps' symbol names (dladdr)

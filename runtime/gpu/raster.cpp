@@ -312,10 +312,13 @@ static void setup_texunit(DrawState &ds, u32 i) {
     }
     if (use_hw)
         for (u32 f = 0; f < nfaces; f++) state_tex.emplace_back(faddr[f], total);
-    if (use_hw && nfaces == 1 && levels == 1 && (tu.type == 0 || tu.type == 3) && hw_surface_for(addr, tu.w, tu.h, fmt)) {
+    // (a mipmapped texture: its levels count in fmt's bits 8+; a backend that can't make them rejects fmt > 4)
+    if (use_hw && nfaces == 1 && (tu.type == 0 || tu.type == 3) &&
+        hw_surface_for(addr, tu.w, tu.h, levels == 1 ? fmt : fmt | levels << 8)) {
         tu.surf = true;  // render-to-texture: sampled where the GPU holds it
         tu.surf_addr = addr;
         tu.surf_fmt = (u8)fmt;
+        tu.surf_levels = (u8)levels;
     } else {
         for (u32 f = 0; f < nfaces; f++) {
             hw_guest_read(faddr[f], total);  // render-to-texture: GPU-only data to guest first

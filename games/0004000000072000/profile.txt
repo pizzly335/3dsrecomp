@@ -1,0 +1,10 @@
+# Fire Emblem: Awakening (Kakusei, Japan Rev 1 - 0004000000072000)
+# One-screen auto-focus rules:
+# - Global BattleManager* at 0x004ce95c is non-zero during 3D combat: keep focus on the top screen.
+# - When the bottom screen is dark/blank (movies, cutscenes, transitions), focus the top screen.
+
+value battle_mgr = u32 0x004ce95c
+value bottom_dark = runtime bottom_dark
+
+focus top when battle_mgr != 0
+focus top after 6 when bottom_dark >= 92

@@ -197,6 +197,7 @@ struct TexUnitState {
     bool surf = false;
     u8 surf_fmt = 0;
     u32 surf_addr = 0;
+    u8 surf_levels = 1;  // >1: the game's mip levels, made from the copy on the GPU instead
 };
 u32 sample_simple2d(const TexUnitState &tu, float u, float v);
 
@@ -344,6 +345,12 @@ struct DrawState {
     bool early_z;      // depth/stencil test can run before shading
     bool need_shade;   // fragment color is needed at all
     u32 depth_bits;
+    // (not PICA state) set by the Metal backend for a particle sprite drawn into a 3D scene: soft particles
+    // (fsgen.cpp), faded where it meets the scene behind it
+    bool soft = false;
+    // (not PICA state) set by the Metal backend: 1 = the procedural sand haze (fsgen.cpp), for the texture in
+    // games/<title id>/procedural_sand.txt
+    u8 fx = 0;
 };
 
 // ---------------------------------------------------------------- global GPU state
@@ -539,6 +546,7 @@ struct HwBackend {
     void (*set_texture_filter)(int mode);
     int (*texture_filter_count)();
     const char *(*texture_filter_name)(int mode);
+    void (*set_hd_textures)(bool on);
     void (*set_clear_after_top_transfer)(bool on);
     void (*set_key_black_bottom)(bool on);
     // build step: precompile the shaders of pipeline lists (may be null)

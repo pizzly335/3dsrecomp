@@ -57,6 +57,7 @@ float busy();  // fraction of the last ~2 s the GPU spent on our work (0 without
 void set_texture_filter(int mode);
 int texture_filter_count();                 // modes, including 0 (off)
 const char *texture_filter_name(int mode);  // "Off", "Sharp", "Smooth"
+void set_hd_textures(bool on);              // 4x HD texture / vector font replacements (<gamedir>/hdtextures/)
 // (Metal) clear render targets to transparent after each display transfer from them, before the next draw into
 // them (see runtime/gpu/metal.mm)
 void set_clear_after_top_transfer(bool on);

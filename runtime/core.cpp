@@ -203,12 +203,12 @@ static bool lazy_compile(u32 addr) {
     char gamedir[4096];
     if (!realpath(g_game.dir.c_str(), gamedir)) return false;
     char base[256];
-    snprintf(base, sizeof base, "%s/build/lazy/lazy_%08x", root.c_str(), addr);
+    snprintf(base, sizeof base, "/tmp/recomp_lazy/lazy_%08x", addr);
     char hexaddr[16];
     snprintf(hexaddr, sizeof hexaddr, "%x", addr);
-    std::string cmd = "mkdir -p '" + root + "/build/lazy' && cd '" + root + "' && $( [ -x .venv/bin/python ] && echo .venv/bin/python || echo python3 ) -m tools.recomp.gen '" +
+    std::string cmd = "mkdir -p /tmp/recomp_lazy && cd '" + root + "' && python3 -m tools.recomp.gen '" +
                       gamedir + "' generated/" + game + " --lazy " + hexaddr + " --lazy-out " + base +
-                      ".c > /dev/null && clang -O1 -w -ffp-contract=off -fno-strict-aliasing -shared -fPIC " +
+                      ".c && /usr/bin/clang -O1 -w -ffp-contract=off -fno-strict-aliasing -shared -fPIC " +
                       (TARGET_OS_OSX ? "-undefined dynamic_lookup " : "") + "-Iruntime -Igenerated/" + game + " " + base +
                       ".c -o " + base + platform::module_suffix();
     LOG("[lazy] recompiling missing code at %08x\n", addr);

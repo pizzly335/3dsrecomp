@@ -5,10 +5,10 @@ ROOT := ../..
 ifeq ($(origin CXX),default)
 CXX := clang++
 endif
-CXXFLAGS ?= -std=c++20 -O2 -g -Wall -Wno-unused-function -Wno-unused-variable -I$(ROOT)/runtime -I$(ROOT)/third_party -I. -DRECOMP_SOURCE_DIR=\"$(abspath $(ROOT))\"
+CXXFLAGS ?= -std=c++20 -O2 -g -Wall -Wno-unused-function -Wno-unused-variable -I$(ROOT)/runtime -I$(ROOT)/third_party -I. -Ibuild/msl -DRECOMP_SOURCE_DIR=\"$(abspath $(ROOT))\"
 GPU_SRC := $(wildcard $(ROOT)/runtime/gpu/*.cpp)
 ifeq ($(shell uname),Darwin)
-LDFLAGS ?= -lpthread -framework Metal -framework Foundation -framework CoreVideo
+LDFLAGS ?= -lpthread -lcompression -framework Metal -framework Foundation -framework CoreVideo
 GPU_MM := $(wildcard $(ROOT)/runtime/gpu/*.mm)
 GPU_SRC := $(filter-out $(wildcard $(ROOT)/runtime/gpu/vulkan*.cpp $(ROOT)/runtime/gpu/vk_*.cpp),$(GPU_SRC))
 else
@@ -35,7 +35,13 @@ build:
 build/gpu_%.o: $(ROOT)/runtime/gpu/%.cpp $(HDR) | build
 	$(CXX) $(CXXFLAGS) -c $< -o $@
 
-build/gpumm_%.o: $(ROOT)/runtime/gpu/%.mm $(HDR) | build
+# the Metal shader sources, embedded as string literals as in the CMake build (tools/embed_text.cmake)
+MSL_INC := $(patsubst $(ROOT)/runtime/gpu/shaders/%,build/msl/%.inc,$(wildcard $(ROOT)/runtime/gpu/shaders/*.metal))
+build/msl/%.inc: $(ROOT)/runtime/gpu/shaders/% $(ROOT)/tools/embed_text.cmake
+	mkdir -p build/msl
+	cmake -DIN=$< -DOUT=$@ -P $(ROOT)/tools/embed_text.cmake
+
+build/gpumm_%.o: $(ROOT)/runtime/gpu/%.mm $(HDR) $(MSL_INC) | build
 	$(CXX) $(CXXFLAGS) -fobjc-arc -c $< -o $@
 
 build/%.o: %.cpp $(HDR) | build

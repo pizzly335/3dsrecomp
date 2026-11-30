@@ -1,0 +1,10 @@
+# Soft particles (runtime/gpu/metal.mm): sprites sampling one of these textures fade out where they meet the scene
+# behind them, instead of being cut off in a hard line by the floor, walls or bodies. Smoke and dust only: spell
+# glows drawn hugging a body must keep their edges. One texture hash per line (as in tex_<w>x<h>_<fmt>_<hash>).
+d14971c19ea07809  256x128 puff sheet: EFF_DUST*, EFF_SMOKE*, EFF_PUFF, wind spells
+cc5916db6b96b0ad  128x64 puff sheet: EFF_DUST1, EFF_SMOKE1
+c37a7420167cb292  256x128 puff sheet: EFF_DUST3, EFF_SMOKE3
+a78c428cb04fb99e  64x128 dust splash: EFF_DUST_*, EFF_SMOKE_*, EFF_SNOW_*
+d8371a6100d91643  16x16 soft blob: EFF_DUST*, EFF_SMOKE*
+ee00769229af2c50  32x64: EFF_PUFF
+1cff0537d7f834d6  256x128 smoke sheet: EFF_TITLE2, EFF_TITLE3 (the title demo)

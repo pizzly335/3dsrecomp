@@ -1,0 +1,49 @@
+game = "awakening"
+description = "Boot Fire Emblem: Awakening (JP Rev 1) through save init, title screen, avatar setup, and Premonition 3D map/battle"
+frames = 6000
+swkbd = "ルフレ"
+allow_lazy = false
+input = [
+  "120:A:6",
+  "260:A:6",
+  "450:START:6",
+  "850:A:6",
+  "960:A:6",
+  "1050:A:6",
+  "1140:A:6",
+  "1230:A:6",
+  "1420:A:6",
+  "1550:START:6",
+  "1590:A:6",
+  "1700:START:6",
+  "1740:A:6",
+  "1850:START:6",
+  "1890:A:6",
+  "1980:START:6",
+  "2040:A:6",
+  "2150:DDOWN:6",
+  "2200:A:6",
+  "2300:A:6",
+  "2600:START:6",
+  "A:6 every 55 from 2750 to 6000"
+]
+
+[[checkpoint]]
+frame = 800
+screens = ["top", "bottom"]
+
+[[checkpoint]]
+frame = 2000
+screens = ["top", "bottom"]
+
+[[checkpoint]]
+frame = 3200
+screens = ["top"]
+
+[[checkpoint]]
+frame = 4600
+screens = ["top", "bottom"]
+
+[[checkpoint]]
+frame = 6000
+screens = ["top", "bottom"]

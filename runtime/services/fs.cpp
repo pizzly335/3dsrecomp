@@ -127,6 +127,8 @@ struct Archive {
     u32 id;
     std::string host;  // host folder for directory-backed archives, or the RomFS image of a system archive
     bool romfs = false;
+    u64 ncch_tid = 0;
+    u8 media_type = 0;
 };
 
 // System archives (NCCH archive 0x2345678A) come from system_archives/<title id>.romfs, next to the game files
@@ -598,10 +600,21 @@ struct FsUser : Service {
             a.romfs = true;
         } else if (id == 0x2345678A) {
             u64 tid = (u64)p.word(0) | ((u64)p.word(1) << 32);
-            a.host = system_archive_path(tid);
-            if (a.host.empty()) {
-                VLOG("[fs] system archive %016llx not available\n", (unsigned long long)tid);
-                return ERR_NOT_FOUND;
+            u8 media = p.data.size() >= 9 ? p.data[8] : 0;
+            a.ncch_tid = tid;
+            a.media_type = media;
+            if (media == 1 && (tid >> 32) == 0x0004008Cull) {
+                a.host = g_game.dir + "/dlc";
+                if (!fsys::exists(a.host + "/manifest.json")) {
+                    VLOG("[fs] DLC archive %016llx not installed\n", (unsigned long long)tid);
+                    return ERR_NOT_FOUND;
+                }
+            } else {
+                a.host = system_archive_path(tid);
+                if (a.host.empty()) {
+                    VLOG("[fs] system archive %016llx not available\n", (unsigned long long)tid);
+                    return ERR_NOT_FOUND;
+                }
             }
         } else if (id == kOtherSaveData || id == kOtherSaveDataPermitted) {
             // another title's save data (Tomodachi Life looks for its predecessors'): none here, as on a 3DS that
@@ -642,9 +655,19 @@ struct FsUser : Service {
     u32 open_file(Archive *a, const LowPath &p, u32 flags, ObjPtr *out) {
         auto fs = std::make_shared<FileSession>();
         if (a->id == 0x2345678A) {
-            fs->fd = open(a->host.c_str(), O_RDONLY);
-            if (fs->fd < 0) return ERR_NOT_FOUND;
-            VLOG("[fs] system archive file %s\n", a->host.c_str());
+            if (a->media_type == 1 && (a->ncch_tid >> 32) == 0x0004008Cull) {
+                u16 cidx = p.data.size() >= 8 ? (u16)p.word(1) : 0;
+                u32 kind = p.data.size() >= 12 ? p.word(2) : 0;
+                if (kind != 0) return ERR_NOT_FOUND;
+                std::string dlc_file = a->host + "/" + std::to_string(cidx) + ".romfs";
+                fs->fd = open(dlc_file.c_str(), O_RDONLY);
+                if (fs->fd < 0) return ERR_NOT_FOUND;
+                VLOG("[fs] DLC %016llx content %u -> ok\n", (unsigned long long)a->ncch_tid, cidx);
+            } else {
+                fs->fd = open(a->host.c_str(), O_RDONLY);
+                if (fs->fd < 0) return ERR_NOT_FOUND;
+                VLOG("[fs] system archive file %s\n", a->host.c_str());
+            }
         } else if (a->romfs) {
             // binary path: [type, ...]; type 0 = the RomFS
             open_romfs();

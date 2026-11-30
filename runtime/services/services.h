@@ -37,6 +37,7 @@ FramebufferInfo gsp_framebuffer(int screen);  // what the LCD shows (any thread)
 void gsp_vblank();                             // (host thread, lock not held) VBlank interrupts
 void gsp_process_gx();                         // (GPU/host thread) run queued GX commands
 bool gsp_gx_pending();
+void gsp_request_dump(const std::string &dir);  // (any thread) dump the next frame's GX work into dir (see gsp.cpp)
 struct GxStats { u64 cmdlists, gpu_ns, transfers; };
 extern GxStats gx_stats;
 // hid

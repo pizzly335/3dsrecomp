@@ -39,7 +39,7 @@ copy_game() {
   [ -f "$1/romfs.bin" ] && cp "$1/romfs.bin" "$2/"
   [ -f "$1/exefs/icon.bin" ] && mkdir -p "$2/exefs" && for x in icon banner logo; do [ -f "$1/exefs/$x.bin" ] && cp "$1/exefs/$x.bin" "$2/exefs/"; done
   local tid=$(python3 -c "import json;print(json.load(open('$1/info.json'))['program_id'])")
-  for f in pipelines.bin profile.txt vsprograms.bin; do [ -f "games/$tid/$f" ] && cp "games/$tid/$f" "$2/"; done
+  for f in pipelines.bin profile.txt vsprograms.bin soft_particles.txt procedural_sand.txt; do [ -f "games/$tid/$f" ] && cp "games/$tid/$f" "$2/"; done
   [ -f "$3" ] && cp "$3" "$2/shaders.metallib"
   return 0
 }

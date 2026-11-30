@@ -20,6 +20,7 @@ void frontend_set_layout(int layout);
 int frontend_layout_count();
 const char *frontend_layout_name(int layout);
 void frontend_set_fullscreen(bool on);
+void frontend_set_widescreen(bool on);
 bool frontend_typing();  // the game's own keyboard is up and the host keyboard types into it (profile "keyboard")
 void frontend_set_split(bool on);  // separate windows, one per screen
 void frontend_set_scale_mode(int mode);  // 0 auto, 1-4

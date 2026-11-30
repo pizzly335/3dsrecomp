@@ -9,6 +9,7 @@
 #include "platform.h"
 #include <unistd.h>
 
+#include <filesystem>
 #include <algorithm>
 #include <atomic>
 #include <cmath>
@@ -21,6 +22,7 @@
 #include <vector>
 
 #include "aim.h"
+#include "awakening.h"
 #include "freecam.h"
 #include "audio_iface.h"
 #include "gpu_iface.h"
@@ -46,6 +48,8 @@ static std::mutex wake_m;
 static std::condition_variable wake_cv;
 static bool wake_flag;
 static SDL_Gamepad *pad;
+static bool pad_tp_down = false;
+static int pad_tp_x = 160, pad_tp_y = 120;
 static int scale = 2;
 static u32 shot_frame = 0, shot_from = 0;  // RECOMP_SHOT every n frames, from RECOMP_SHOT_FROM
 static u64 frame_count = 0;
@@ -219,6 +223,17 @@ static int shown_layout() { return window2 ? 1 : layout; }
 static int scale_mode = -1;
 constexpr int kMaxAutoScale = 4;
 
+static void sync_widescreen_layouts() {
+    for (int i = 0; i < kLayouts; i++) layouts[i] = kBaseLayouts[i];
+    if (awakening::active() && g_settings.widescreen) {
+        layouts[0] = {"Stacked", 427, 480, {0, 0, 427, 240}, {53.5f, 240, 320, 240}};
+        layouts[1] = {"Top screen only", 427, 240, {0, 0, 427, 240}, {}};
+        layouts[2] = {"Side by side", 747, 240, {0, 0, 427, 240}, {427, 0, 320, 240}};
+        layouts[3] = {"Large top, small bottom", 587, 240, {0, 0, 427, 240}, {427, 120, 160, 120}};
+        layouts[5] = {"Stacked, bottom first", 427, 480, {0, 240, 427, 240}, {53.5f, 0, 320, 240}};
+    }
+}
+
 static void apply_layout() {
     const ScreenLayout &l = layouts[shown_layout()];
     SDL_SetRenderLogicalPresentation(renderer, l.w, l.h, SDL_LOGICAL_PRESENTATION_LETTERBOX);
@@ -292,7 +307,9 @@ void frontend_init() {
         // the same pictures every run: GPU work done before the game hears it is (transfers, shaders), at a fixed
         // resolution unless one is asked for
         setenv("GPU_SYNC_SHADERS", "1", 1);
-        setenv("GPU_METAL_EAGER", "1", 1);
+        // (RECOMP_DET_GPU_LAZY=1: not the eager write-back, so copies and transfers of GPU images stay on the GPU as
+        // in normal play -- to test post-processing at the internal resolution)
+        if (!getenv("RECOMP_DET_GPU_LAZY")) setenv("GPU_METAL_EAGER", "1", 1);
         setenv("GPU_EAGER", "1", 1);
         setenv("GPU_SCALE", "1", 0);
         kernel::det_set_hooks({det_vblank, hid_tick, kernel::dsp_tick});
@@ -313,6 +330,8 @@ void frontend_init() {
         SDL_free(ids);
     }
     if (const char *s = getenv("RECOMP_SCALE")) scale = atoi(s);
+    awakening::init();
+    sync_widescreen_layouts();
     layout = std::clamp(g_settings.layout, 0, frontend_layout_count() - 1);
     if (getenv("RECOMP_TOUCH")) layout = kTouchLayout;  // (trying the touch controls on a Mac)
     init_present();
@@ -340,6 +359,7 @@ void frontend_init() {
     if (gpu::scale()) scale_mode = gpu::scale_is_auto() ? 0 : gpu::scale();
     if (scale_mode == 0 && g_settings.scale) frontend_set_scale_mode(g_settings.scale);
     if (g_settings.tex_filter && !getenv("GPU_TEX_FILTER")) gpu::set_texture_filter(g_settings.tex_filter);
+    if (!getenv("GPU_HD_TEXTURES")) gpu::set_hd_textures(g_settings.hd_textures);
     audio::set_volume(g_settings.volume / 100.0f);
     menu::init(window, renderer);
     touch::init(window, renderer);
@@ -358,6 +378,13 @@ void frontend_set_layout(int l) {
     apply_layout();
     update_touch_layout();
     reshape(from, shown_layout());
+}
+
+void frontend_set_widescreen(bool on) {
+    g_settings.widescreen = on;
+    sync_widescreen_layouts();
+    apply_layout();
+    update_touch_layout();
 }
 void frontend_set_split(bool on) {
     if (on == (window2 != nullptr)) return;
@@ -1116,7 +1143,7 @@ static void present() {
     // faster than the 3DS: draw at most every 12 ms (a display shows no more), except the frames being captured
     static auto last_drawn = steady_clock::now();
     const auto t = steady_clock::now();
-    if (g_settings.speed > 100 && t - last_drawn < milliseconds(12) && !shot_due(frame_count + 1)) {
+    if (awakening::effective_speed() > 100 && t - last_drawn < milliseconds(12) && !shot_due(frame_count + 1)) {
         frame_count++;
         g_frame = frame_count;
         return;
@@ -1200,6 +1227,18 @@ static void present() {
     const bool bottom_seen = window2 || (pl.bottom.w && (pl.pip != 1 || pl.alpha > 0.5f));
     if (pl.top.w && pl.pip != 0 && (g_settings.hud == 2 || (g_settings.hud == 1 && !bottom_seen))) hud::draw(renderer, pl.top);
     onescreen::draw(renderer, t_bottom, f);
+    if (pad && pad_tp_down && pl.bottom.w > 0 && !menu::is_open() && !menu::keyboard_open()) {
+        const float sx = pl.bottom.x + (pad_tp_x + 0.5f) * pl.bottom.w / 320.0f;
+        const float sy = pl.bottom.y + (pad_tp_y + 0.5f) * pl.bottom.h / 240.0f;
+        const float r = std::max(3.0f, pl.bottom.h * 0.018f);
+        SDL_SetRenderDrawBlendMode(renderer, SDL_BLENDMODE_BLEND);
+        const SDL_FRect outer{sx - r - 1.0f, sy - r - 1.0f, (r + 1.0f) * 2, (r + 1.0f) * 2};
+        const SDL_FRect inner{sx - r * 0.6f, sy - r * 0.6f, r * 1.2f, r * 1.2f};
+        SDL_SetRenderDrawColorFloat(renderer, 0.0f, 0.0f, 0.0f, 0.55f);
+        SDL_RenderFillRect(renderer, &outer);
+        SDL_SetRenderDrawColorFloat(renderer, 1.0f, 0.92f, 0.55f, 0.92f);
+        SDL_RenderFillRect(renderer, &inner);
+    }
     if (touch::enabled() && !menu::is_open() && !menu::keyboard_open()) touch::draw();
     menu::draw();
     write_window_shot(renderer, "window");
@@ -1524,6 +1563,11 @@ static void poll_input_devices(u32 &buttons, s16 &cx, s16 &cy, bool &touch, u16 
         tx = (u16)std::clamp(hud_tap_x, 0, 319);
         ty = (u16)std::clamp(hud_tap_y, 0, 239);
     }
+    if (!touch && pad && pad_tp_down) {  // DualSense / PS4 controller touchpad mapped to 3DS bottom screen
+        touch = true;
+        tx = (u16)std::clamp(pad_tp_x, 0, 319);
+        ty = (u16)std::clamp(pad_tp_y, 0, 239);
+    }
     if (touch::enabled()) {  // fingers: the on-screen controls and the bottom screen (not the mouse)
         touch::poll(buttons, cx, cy, touch, tx, ty);
         return;
@@ -1633,7 +1677,7 @@ static void audio_thread() {
     platform::set_thread_interactive();
     auto next = steady_clock::now();
     for (;;) {
-        next += nanoseconds(1000000000ll * 160 / 32728 * 100 / g_settings.speed);
+        next += nanoseconds(1000000000ll * 160 / 32728 * 100 / awakening::effective_speed());
         std::this_thread::sleep_until(next);
         if (paused) {
             next = steady_clock::now();
@@ -1672,7 +1716,7 @@ void frontend_run() {
             }
             // faster than the 3DS: the next VBlank waits until the game has finished its frame (for up to one 3DS
             // frame), so it never falls behind and plays the same at any speed
-            if (g_settings.speed > 100 && !paused && now < next_vblank + nanoseconds(16715000) &&
+            if (awakening::effective_speed() > 100 && !paused && now < next_vblank + nanoseconds(16715000) &&
                 (kernel::guest_busy() || kernel::gsp_gx_pending())) {
                 std::this_thread::sleep_for(microseconds(100));
                 continue;
@@ -1794,16 +1838,27 @@ void frontend_run() {
             if (ev.type == SDL_EVENT_GAMEPAD_ADDED && !pad) pad = SDL_OpenGamepad(ev.gdevice.which);
             if (ev.type == SDL_EVENT_GAMEPAD_REMOVED && pad && SDL_GetGamepadID(pad) == ev.gdevice.which) {
                 SDL_CloseGamepad(pad);  // another one still connected takes over; else back to the touch controls
+                pad_tp_down = false;
                 int n = 0;
                 SDL_JoystickID *ids = SDL_GetGamepads(&n);
                 pad = n > 0 ? SDL_OpenGamepad(ids[0]) : nullptr;
                 SDL_free(ids);
                 if (!pad) touch::gamepad(false);
             }
-            // Select + Start: the menu, for gamepads whose Home button the system keeps (iOS)
+            if ((ev.type == SDL_EVENT_GAMEPAD_TOUCHPAD_DOWN || ev.type == SDL_EVENT_GAMEPAD_TOUCHPAD_MOTION ||
+                 ev.type == SDL_EVENT_GAMEPAD_TOUCHPAD_UP) &&
+                ev.gtouchpad.touchpad == 0 && ev.gtouchpad.finger == 0) {
+                pad_tp_x = std::clamp((int)std::lround(ev.gtouchpad.x * 319.0f), 0, 319);
+                pad_tp_y = std::clamp((int)std::lround(ev.gtouchpad.y * 239.0f), 0, 239);
+                pad_tp_down = (ev.type != SDL_EVENT_GAMEPAD_TOUCHPAD_UP);
+                if (pad_tp_down && g_settings.pip == 1) pip_active_until = SDL_GetTicks() + 3000;
+                continue;
+            }
+            // Select + Start (Create + Options on DualSense): the menu, for gamepads whose Home button the system keeps
             if (ev.type == SDL_EVENT_GAMEPAD_BUTTON_DOWN && pad && !menu::is_open() &&
                 ((ev.gbutton.button == SDL_GAMEPAD_BUTTON_START && SDL_GetGamepadButton(pad, SDL_GAMEPAD_BUTTON_BACK)) ||
                  (ev.gbutton.button == SDL_GAMEPAD_BUTTON_BACK && SDL_GetGamepadButton(pad, SDL_GAMEPAD_BUTTON_START)))) {
+                pad_tp_down = false;
                 menu::toggle();
                 continue;
             }
@@ -1824,12 +1879,18 @@ void frontend_run() {
                 (ev.type == SDL_EVENT_GAMEPAD_BUTTON_DOWN && ev.gbutton.button == SDL_GAMEPAD_BUTTON_RIGHT_STICK))
                 swap_screens();
             if ((ev.type == SDL_EVENT_KEY_DOWN && ev.key.scancode == SDL_SCANCODE_E && !ev.key.repeat) ||
-                (ev.type == SDL_EVENT_GAMEPAD_BUTTON_DOWN && ev.gbutton.button == SDL_GAMEPAD_BUTTON_LEFT_STICK))
+                (ev.type == SDL_EVENT_GAMEPAD_BUTTON_DOWN && ev.gbutton.button == SDL_GAMEPAD_BUTTON_LEFT_STICK)) {
                 if (const profile::Button *b = profile::button()) {  // the HUD button: a tap on the bottom screen
                     hud_tap_x = b->tx;
                     hud_tap_y = b->ty;
                     hud_tap_until = frame_count + 6;
+                } else if (ev.type == SDL_EVENT_GAMEPAD_BUTTON_DOWN) {
+                    // L3 cycles screen layouts when the game has no extra HUD button
+                    g_settings.layout = (layout + 1) % frontend_layout_count();
+                    frontend_set_layout(g_settings.layout);
+                    settings_save();
                 }
+            }
             if (aiming && SDL_GetWindowRelativeMouseMode(window)) {  // the captured mouse aims
                 if (ev.type == SDL_EVENT_MOUSE_MOTION) {
                     aim_mx += ev.motion.xrel;
@@ -1851,6 +1912,13 @@ void frontend_run() {
                 g_settings.scale = scale_mode > 0 ? scale_mode : 0;
                 settings_save();
             }
+            if (ev.type == SDL_EVENT_KEY_DOWN && ev.key.scancode == SDL_SCANCODE_F10 && !ev.key.repeat) {
+                // capture the next frame for tools/gpu_test/replay (RENDERING.md): <save folder>/dumps/dump_<frame>/
+                const std::string dir = g_save_base + "/dumps";
+                std::filesystem::create_directories(dir);
+                kernel::gsp_request_dump(dir);
+                LOG("[diag] F10: capturing the next frame into %s\n", dir.c_str());
+            }
             if (ev.type == SDL_EVENT_KEY_DOWN && ev.key.scancode == SDL_SCANCODE_F12) {  // diagnostics into log.txt
                 LOG("[diag] F12: %llu cmdlists, %llu display transfers so far\n",
                     (unsigned long long)kernel::gx_stats.cmdlists, (unsigned long long)kernel::gx_stats.transfers);
@@ -1868,9 +1936,10 @@ void frontend_run() {
             next_vblank = steady_clock::now();
             continue;
         }
-        frame = nanoseconds(16715000ll * 100 / g_settings.speed);
-        kernel::set_clock_speed((u32)g_settings.speed);
-        if (const int v = g_settings.speed <= 100 && !det && !getenv("RECOMP_NOVSYNC") && !window_hidden &&
+        const int eff_spd = awakening::effective_speed();
+        frame = nanoseconds(16715000ll * 100 / eff_spd);
+        kernel::set_clock_speed((u32)eff_spd);
+        if (const int v = eff_spd <= 100 && !det && !getenv("RECOMP_NOVSYNC") && !window_hidden &&
                           steady_clock::now() >= vsync_held_until;
             v != vsync) {
             vsync = v;

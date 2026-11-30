@@ -1,0 +1,4 @@
+# Procedural sand haze (runtime/gpu/metal.mm sand_draw, fsgen.cpp DrawState::fx 1): draws sampling one of these
+# textures keep its alpha as where the sand is, and get moving detail made at screen resolution (drifting sheets of
+# sand and blown grains) instead of the magnified, blurred texture. One texture hash per line.
+337423f32d57f1d0  128x128 wisp sheet: the desert battle's blowing sand (drawn as half-screen quads, no depth test)

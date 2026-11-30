@@ -8,6 +8,7 @@
 #     files in Contents/Resources/games/<name>/ (from data/<name>) and its code in Contents/Frameworks/<name>.dylib
 # Homebrew reading sdmc:/ finds it in ~/Library/Application Support/3dsrecomp/sdmc.
 set -e
+cd "$(dirname "$0")/.."
 B=${BUILD:-build}  # BUILD: the cmake build folder
 GAMES=
 if [ "$1" = --games ]; then
@@ -44,10 +45,12 @@ copy_game() {
   mkdir -p "$2"
   cp "$1/exheader.bin" "$1/code.bin" "$1/info.json" "$2/"
   [ -f "$1/romfs.bin" ] && cp "$1/romfs.bin" "$2/"
+  [ -d "$1/dlc" ] && cp -r "$1/dlc" "$2/"
+  [ -d "$1/hdtextures" ] && cp -r "$1/hdtextures" "$2/"
   [ -f "$1/exefs/icon.bin" ] && mkdir -p "$2/exefs" && for x in icon banner logo; do [ -f "$1/exefs/$x.bin" ] && cp "$1/exefs/$x.bin" "$2/exefs/"; done
   tid=$(python3 -c "import json;print(json.load(open('$1/info.json'))['program_id'])")
   # shipped pipeline and vertex program lists, the profile
-  for f in pipelines.bin profile.txt vsprograms.bin; do [ -f "games/$tid/$f" ] && cp -L "games/$tid/$f" "$2/"; done
+  for f in pipelines.bin profile.txt vsprograms.bin soft_particles.txt procedural_sand.txt; do [ -f "games/$tid/$f" ] && cp -L "games/$tid/$f" "$2/"; done
   [ -f "$3" ] && cp "$3" "$4"
   return 0
 }
@@ -65,14 +68,32 @@ else
   [ -d system_archives ] && cp -r system_archives "$OUT/Contents/Resources/game/"
 fi
 # app icon from the game's SMDH
-if [ -f "$D/exefs/icon.bin" ] && command -v magick >/dev/null; then
+if [ -f "$D/exefs/icon.bin" ]; then
   T=$(mktemp -d)
   python3 tools/smdh_icon.py "$D/exefs/icon.bin" "$T/icon.ppm"
   mkdir -p "$T/icon.iconset"
-  for s in 16 32 64 128 256 512; do
-    magick "$T/icon.ppm" -filter Mitchell -resize ${s}x${s} "$T/icon.iconset/icon_${s}x${s}.png"
-    magick "$T/icon.ppm" -filter Mitchell -resize $((s*2))x$((s*2)) "$T/icon.iconset/icon_${s}x${s}@2x.png"
-  done
+  if command -v magick >/dev/null; then
+    for s in 16 32 64 128 256 512; do
+      magick "$T/icon.ppm" -filter Mitchell -resize ${s}x${s} "$T/icon.iconset/icon_${s}x${s}.png"
+      magick "$T/icon.ppm" -filter Mitchell -resize $((s*2))x$((s*2)) "$T/icon.iconset/icon_${s}x${s}@2x.png"
+    done
+  elif command -v sips >/dev/null; then
+    python3 -c "
+import re, struct, zlib
+d = open('$T/icon.ppm', 'rb').read()
+m = re.match(rb'P6\s+(\d+)\s+(\d+)\s+\d+\s', d)
+w, h = int(m.group(1)), int(m.group(2))
+rgb = d[m.end():]
+raw = b''.join(b'\x00' + rgb[y*w*3:(y+1)*w*3] for y in range(h))
+ch = lambda t, b: struct.pack('>I', len(b)) + t + b + struct.pack('>I', zlib.crc32(t+b) & 0xffffffff)
+open('$T/icon.png', 'wb').write(b'\x89PNG\r\n\x1a\n' + ch(b'IHDR', struct.pack('>IIBBBBB', w, h, 8, 2, 0, 0, 0)) + ch(b'IDAT', zlib.compress(raw)) + ch(b'IEND', b''))
+"
+    for s in 16 32 64 128 256 512; do
+      sips -z $s $s "$T/icon.png" --out "$T/icon.iconset/icon_${s}x${s}.png" >/dev/null 2>&1
+      s2=$((s*2))
+      sips -z $s2 $s2 "$T/icon.png" --out "$T/icon.iconset/icon_${s}x${s}@2x.png" >/dev/null 2>&1
+    done
+  fi
   iconutil -c icns "$T/icon.iconset" -o "$OUT/Contents/Resources/icon.icns" && ICON='<key>CFBundleIconFile</key><string>icon</string>'
   rm -rf "$T"
 fi

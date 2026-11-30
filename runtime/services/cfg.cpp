@@ -5,16 +5,17 @@
 
 namespace kernel {
 
-static int cfg_language() {
-    // 0 JP, 1 EN, 2 FR, 3 DE, 4 IT, 5 ES, 6 ZH, 7 KO, 8 NL, 9 PT, 10 RU, 11 TW
-    if (const char *l = getenv("RECOMP_LANGUAGE")) return atoi(l);
-    return 1;
-}
-
 static u32 cfg_region() {
     // 0 JPN, 1 USA, 2 EUR, 3 AUS, 4 CHN, 5 KOR, 6 TWN: the game's own region (SMDH), EUR for region-free ones
     if (const char *r = getenv("RECOMP_REGION")) return (u32)atoi(r);
     return g_game.region >= 0 && g_game.region != 3 ? (u32)g_game.region : 2;
+}
+
+static int cfg_language() {
+    // 0 JP, 1 EN, 2 FR, 3 DE, 4 IT, 5 ES, 6 ZH, 7 KO, 8 NL, 9 PT, 10 RU, 11 TW
+    if (const char *l = getenv("RECOMP_LANGUAGE")) return atoi(l);
+    if (cfg_region() == 0) return 0;  // Japanese consoles always run in Japanese
+    return 1;
 }
 
 // country (CFG country code) and names matching the region
@@ -137,13 +138,22 @@ struct Cfg : Service {
             ipc.ok(2);
             ipc.set(2, 1);
             break;
-        case 0x0009:  // GetCountryCodeString
+        case 0x0009: {  // GetCountryCodeString
+            const char *cc = "GB";
+            switch (cfg_region()) {
+            case 0: cc = "JP"; break;
+            case 1: cc = "US"; break;
+            case 4: cc = "CN"; break;
+            case 5: cc = "KR"; break;
+            case 6: cc = "TW"; break;
+            }
             ipc.ok(2);
-            ipc.set(2, 'G' | ('B' << 8));
+            ipc.set(2, (u8)cc[0] | ((u32)(u8)cc[1] << 8));
             break;
+        }
         case 0x000A:  // GetCountryCodeID
             ipc.ok(2);
-            ipc.set(2, 110);
+            ipc.set(2, cfg_country().code);
             break;
         case 0x000B:  // IsFangateSupported
             ipc.ok(2);

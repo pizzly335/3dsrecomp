@@ -708,6 +708,211 @@ struct NimAoc : Service {
     }
 };
 
+// ssl:C: works offline for initialization and RNG (ported from zakuro misc.rs)
+struct SslC : Service {
+    using Service::Service;
+    u64 rng_state = 0x853C49E6748FEA9Bull;
+    void handle(IPC &ipc) override {
+        switch (ipc.cmd()) {
+        case 0x0001:  // Initialize
+            ipc.ok();
+            break;
+        case 0x0011: {  // GenerateRandomData(size, mapped buffer)
+            u32 size = std::min<u32>(ipc[1], 0x100000);
+            u32 desc = ipc[2], dst = ipc[3];
+            u8 *p = gptr(dst);
+            for (u32 i = 0; i < size; i++) {
+                rng_state += 0x9E3779B97F4A7C15ull;
+                u64 z = rng_state;
+                z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ull;
+                z = (z ^ (z >> 27)) * 0x94D049BB133111EBull;
+                z ^= z >> 31;
+                p[i] = (u8)(z >> ((i & 7) * 8));
+            }
+            ipc.ok(1, 2);
+            ipc.set(2, desc);
+            ipc.set(3, dst);
+            break;
+        }
+        default:
+            unimplemented(ipc);
+        }
+    }
+};
+
+// Offline session services whose Initialize(0x0001) succeeds on console even without Wi-Fi
+struct OfflineInit : Service {
+    using Service::Service;
+    void handle(IPC &ipc) override {
+        if (ipc.cmd() == 0x0001) ipc.ok();
+        else unimplemented(ipc);
+    }
+};
+
+// am:app: DLC and patch enumeration (ported from fearkov/zakuro misc.rs). Reads <gamedir>/dlc/manifest.json
+// produced by tools/extract_dlc.py if present; otherwise returns TITLE_NOT_FOUND (0xD8A083FA) cleanly.
+struct DlcContent { u32 id; u16 index, flags; u64 size; bool present; };
+struct DlcManifest {
+    bool loaded = false, exists = false;
+    u64 title_id = 0;
+    u16 version = 0;
+    std::vector<DlcContent> contents;
+};
+static const DlcManifest &get_dlc() {
+    static DlcManifest m;
+    if (m.loaded) return m;
+    m.loaded = true;
+    FILE *f = fopen((g_game.dir + "/dlc/manifest.json").c_str(), "rb");
+    if (!f) return m;
+    std::string js;
+    char buf[4096];
+    for (size_t n; (n = fread(buf, 1, sizeof buf, f)) > 0;) js.append(buf, n);
+    fclose(f);
+    auto find_str = [&](const std::string &s, const char *k) -> std::string {
+        size_t p = s.find(std::string("\"") + k + "\"");
+        if (p == std::string::npos) return "";
+        p = s.find('"', s.find(':', p) + 1);
+        if (p == std::string::npos) return "";
+        size_t e = s.find('"', p + 1);
+        return e == std::string::npos ? "" : s.substr(p + 1, e - p - 1);
+    };
+    auto find_num = [&](const std::string &s, const char *k) -> u64 {
+        size_t p = s.find(std::string("\"") + k + "\"");
+        if (p == std::string::npos) return 0;
+        p = s.find(':', p);
+        if (p == std::string::npos) return 0;
+        while (++p < s.size() && (s[p] == ' ' || s[p] == '\t' || s[p] == '\n')) {}
+        if (p < s.size() && s[p] == 't') return 1;
+        return strtoull(s.c_str() + p, nullptr, 10);
+    };
+    std::string tid_s = find_str(js, "title_id");
+    if (tid_s.empty()) return m;
+    m.title_id = strtoull(tid_s.c_str(), nullptr, 16);
+    m.version = (u16)find_num(js, "version");
+    size_t arr = js.find("\"contents\"");
+    if (arr != std::string::npos) {
+        size_t pos = js.find('[', arr);
+        while (pos != std::string::npos) {
+            size_t ob = js.find('{', pos);
+            size_t cb = ob == std::string::npos ? std::string::npos : js.find('}', ob);
+            if (cb == std::string::npos) break;
+            std::string item = js.substr(ob, cb - ob + 1);
+            DlcContent c{};
+            c.id = (u32)find_num(item, "id");
+            c.index = (u16)find_num(item, "index");
+            c.flags = (u16)find_num(item, "flags");
+            c.size = find_num(item, "size");
+            c.present = find_num(item, "present") != 0;
+            m.contents.push_back(c);
+            pos = cb + 1;
+        }
+    }
+    m.exists = true;
+    LOG("[am:app] mounted DLC %016llx v%u (%zu contents)\n", (unsigned long long)m.title_id, m.version, m.contents.size());
+    return m;
+}
+
+struct AmApp : Service {
+    using Service::Service;
+    static constexpr u32 TITLE_NOT_FOUND = 0xD8A083FA;
+    static constexpr u32 CONTENT_INFO_SIZE = 0x18;
+    static void write_content_info(u32 at, const DlcContent &c) {
+        u32 ownership = 0x02 | (c.present ? 0x01 : 0);  // OWNED | DOWNLOADED
+        w32(at + 0, (u32)c.index | ((u32)c.flags << 16));
+        w32(at + 4, c.id);
+        w32(at + 8, (u32)c.size);
+        w32(at + 12, (u32)(c.size >> 32));
+        w32(at + 16, ownership);
+        w32(at + 20, 0);
+    }
+    void handle(IPC &ipc) override {
+        const auto &dlc = get_dlc();
+        switch (ipc.cmd()) {
+        case 0x1001: {  // GetDLCContentInfoCount(media, title_id u64)
+            u64 tid = (u64)ipc[2] | ((u64)ipc[3] << 32);
+            if (!dlc.exists || dlc.title_id != tid) { ipc.result(TITLE_NOT_FOUND); break; }
+            ipc.ok(2);
+            ipc.set(2, (u32)dlc.contents.size());
+            break;
+        }
+        case 0x1002: {  // FindDLCContentInfos(media, title_id u64, count, indices_desc, indices, out_desc, out)
+            u64 tid = (u64)ipc[2] | ((u64)ipc[3] << 32);
+            u32 count = ipc[4], idx_desc = ipc[5], indices = ipc[6], out_desc = ipc[7], out = ipc[8];
+            if (!dlc.exists || dlc.title_id != tid) { ipc.result(TITLE_NOT_FOUND); break; }
+            memset(gptr(out), 0, count * CONTENT_INFO_SIZE);
+            for (u32 i = 0; i < count; i++) {
+                u16 idx = r16(indices + i * 2);
+                for (const auto &c : dlc.contents) {
+                    if (c.index == idx) { write_content_info(out + i * CONTENT_INFO_SIZE, c); break; }
+                }
+            }
+            ipc.ok(1, 4);
+            ipc.set(2, idx_desc); ipc.set(3, indices);
+            ipc.set(4, out_desc); ipc.set(5, out);
+            break;
+        }
+        case 0x1003: {  // ListDLCContentInfos(count, media, title_id u64, first, out_desc, out)
+            u32 count = ipc[1], first = ipc[5], out_desc = ipc[6], out = ipc[7];
+            u64 tid = (u64)ipc[3] | ((u64)ipc[4] << 32);
+            if (!dlc.exists || dlc.title_id != tid) { ipc.result(TITLE_NOT_FOUND); break; }
+            u32 written = 0;
+            for (size_t i = first; i < dlc.contents.size() && written < count; i++, written++)
+                write_content_info(out + written * CONTENT_INFO_SIZE, dlc.contents[i]);
+            ipc.ok(2, 2);
+            ipc.set(2, written);
+            ipc.set(3, out_desc); ipc.set(4, out);
+            break;
+        }
+        case 0x1005:    // GetDLCTitleInfos(media, count, ids_desc, ids, out_desc, out)
+        case 0x100D: {  // GetPatchTitleInfos
+            u32 count = ipc[2], ids_desc = ipc[3], ids = ipc[4], out_desc = ipc[5], out = ipc[6];
+            bool missing = false;
+            for (u32 i = 0; i < count; i++) {
+                u64 tid = (u64)r32(ids + i * 8) | ((u64)r32(ids + i * 8 + 4) << 32);
+                if (ipc.cmd() == 0x1005 && dlc.exists && dlc.title_id == tid) {
+                    u32 at = out + i * 0x18;
+                    w32(at + 0, (u32)tid); w32(at + 4, (u32)(tid >> 32));
+                    w32(at + 8, 0); w32(at + 12, 0);
+                    w32(at + 16, dlc.version); w32(at + 20, 0x40);
+                } else {
+                    missing = true;
+                }
+            }
+            if (missing) ipc.result(TITLE_NOT_FOUND);
+            else {
+                ipc.ok(1, 4);
+                ipc.set(2, ids_desc); ipc.set(3, ids);
+                ipc.set(4, out_desc); ipc.set(5, out);
+            }
+            break;
+        }
+        case 0x1007: {  // ListDataTitleTicketInfos(count, title_id u64, first, out_desc, out)
+            u32 count = ipc[1], first = ipc[4], out_desc = ipc[5], out = ipc[6];
+            u64 tid = (u64)ipc[2] | ((u64)ipc[3] << 32);
+            if (dlc.exists && dlc.title_id == tid && first == 0 && count > 0) {
+                w32(out + 0, (u32)tid); w32(out + 4, (u32)(tid >> 32));
+                w32(out + 8, 0); w32(out + 12, 0);
+                w32(out + 16, dlc.version); w32(out + 20, 0);
+                ipc.ok(2, 2);
+                ipc.set(2, 1);
+                ipc.set(3, out_desc); ipc.set(4, out);
+            } else {
+                ipc.ok(2, 2);
+                ipc.set(2, 0);
+                ipc.set(3, out_desc); ipc.set(4, out);
+            }
+            break;
+        }
+        case 0x1006:  // GetNumDataTitleTickets
+        case 0x1009:  // IsDataTitleInUse
+            ipc.result(TITLE_NOT_FOUND);
+            break;
+        default:
+            unimplemented(ipc);
+        }
+    }
+};
+
 void register_misc() {
     register_service(std::make_shared<Ptm>("ptm:u"));
     register_service(std::make_shared<Ptm>("ptm:sysm"));
@@ -724,8 +929,12 @@ void register_misc() {
     register_y2r();
     register_service(std::make_shared<NimAoc>("nim:aoc"));
     register_service(std::make_shared<Uds>("nwm::UDS"));
-    for (const char *n : {"news:u", "cam:u", "soc:U", "ssl:C", "http:C", "dlp:FKCL", "dlp:SRVR",
-                          "pxi:dev", "act:u", "am:app", "qtm:u", "csnd:SND"})
+    register_service(std::make_shared<SslC>("ssl:C"));
+    register_service(std::make_shared<AmApp>("am:app"));
+    register_service(std::make_shared<OfflineInit>("http:C"));
+    register_service(std::make_shared<OfflineInit>("act:u"));
+    for (const char *n : {"news:u", "cam:u", "soc:U", "dlp:FKCL", "dlp:SRVR",
+                          "pxi:dev", "qtm:u", "csnd:SND"})
         register_service(std::make_shared<Generic>(n));
 }
 

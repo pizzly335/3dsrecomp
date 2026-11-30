@@ -10,13 +10,20 @@
 //   transfer <in> <out> <in_dims> <out_dims> <flags>
 //   copy <in> <out> <size> <in_wg> <out_wg> <flags>
 //   present <paddr> <width> <height> <stride> <format>
+//   vblank                          (the next frame of the game: g_frame + 1)
+//   write <paddr> <size> <offset>   (what the CPU gave the GPU before the next op: <size> bytes of data.bin at <offset>)
+// --game <dir>: the game's data directory (its hdtextures/ and pipeline lists), e.g. data/awakening.
+// The GPU switches are the game's environment variables (GPU_SCALE, GPU_HD_TEXTURES, GPU_AO, GPU_SMOOTH, GPU_SKIP_DRAW,
+// GPU_PTRACE, ...). Make a dump with RECOMP_DUMP=<frame> [RECOMP_DUMP_FRAMES=n] [RECOMP_DUMP_DIR=dir] (services/gsp.cpp).
 #include <chrono>
 #include <cstdio>
+#include <cstring>
 #include <string>
 #include <vector>
 
 #include "gpu/gpu.h"
 #include "gpu/pica.h"
+#include "loader.h"
 #include "png.h"
 #include "rt.h"
 
@@ -94,6 +101,7 @@ int main(int argc, char **argv) {
         if (a == "--trust") gpu::set_trust_invalidations(true);
         if (a == "-r" && i + 1 < argc) repeat = atoi(argv[++i]);
         if (a == "-p" && i + 1 < argc) preset = argv[++i];
+        if (a == "--game" && i + 1 < argc) g_game.dir = argv[++i];
         if (a == "--scribble" && i + 3 < argc) {
             scribbles.push_back({atoi(argv[i + 1]), (u32)strtoul(argv[i + 2], nullptr, 16), (u32)strtoul(argv[i + 3], nullptr, 0)});
             i += 3;
@@ -104,6 +112,10 @@ int main(int argc, char **argv) {
             final_h = atoi(argv[i + 3]);
             i += 3;
         }
+    }
+    {  // the dump's frame number (dump_<frame>): GPU_PTRACE / GPU_SKIP_DRAW count frames as the game does
+        const size_t us = dir.find_last_of('_');
+        if (us != std::string::npos) g_frame = strtoull(dir.c_str() + us + 1, nullptr, 10);
     }
     mem::init();
     if (!load_file(dir + "/fcram.bin", g_mem + mem::LINEAR_BASE, mem::LINEAR_SIZE) ||
@@ -135,6 +147,23 @@ int main(int argc, char **argv) {
         gpu::process_command_list(at, (u32)pre_cmds.size() * 4);
     };
     run_presets();
+    std::vector<u8> data;  // data.bin: the bytes of the `write` lines
+    if (FILE *df = fopen((dir + "/data.bin").c_str(), "rb")) {
+        fseek(df, 0, SEEK_END);
+        data.resize((size_t)ftell(df));
+        fseek(df, 0, SEEK_SET);
+        if (!data.empty() && fread(data.data(), 1, data.size(), df) != data.size()) data.clear();
+        fclose(df);
+    }
+    auto do_write = [&](const char *l) {
+        u32 a, n;
+        unsigned long long off;
+        if (sscanf(l, "%*s %x %x %llx", &a, &n, &off) != 3 || off + n > data.size()) return;
+        if (u8 *p = mem::paddr_ptr(a)) {
+            memcpy(p, data.data() + off, n);
+            gpu::invalidate_memory(a, n);
+        }
+    };
     std::vector<std::string> lines;
     {
         FILE *f = fopen((dir + "/ops.txt").c_str(), "r");
@@ -162,7 +191,8 @@ int main(int argc, char **argv) {
             u32 a, b, c, d, e, g2;
             auto ts = std::chrono::steady_clock::now();
             int k = -1;
-            if (sscanf(l.c_str(), "cmdlist %x %x", &a, &b) == 2) gpu::process_command_list(a, b), k = 0;
+            if (l.compare(0, 6, "write ") == 0) do_write(l.c_str());
+            else if (sscanf(l.c_str(), "cmdlist %x %x", &a, &b) == 2) gpu::process_command_list(a, b), k = 0;
             else if (sscanf(l.c_str(), "fill %x %x %x %x", &a, &b, &c, &d) == 4) gpu::memory_fill(a, b, c, d), k = 1;
             else if (sscanf(l.c_str(), "transfer %x %x %x %x %x", &a, &b, &c, &d, &e) == 5) gpu::display_transfer(a, b, c, d, e), k = 2;
             else if (sscanf(l.c_str(), "copy %x %x %x %x %x %x", &a, &b, &c, &d, &e, &g2) == 6) gpu::texture_copy(a, b, c, d, e, g2), k = 3;
@@ -185,6 +215,15 @@ int main(int argc, char **argv) {
         if (inval) {
             gpu::invalidate_memory(mem::VRAM_PADDR, mem::VRAM_SIZE);
             gpu::invalidate_memory(mem::FCRAM_PADDR, mem::LINEAR_SIZE);
+        }
+        if (o == "write") {
+            do_write(line);
+            continue;
+        }
+        if (o == "vblank") {
+            g_frame++;
+            gpu::vblank();
+            continue;
         }
         auto t0 = std::chrono::steady_clock::now();
         if (o == "cmdlist") {

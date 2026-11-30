@@ -13,6 +13,7 @@
 #include "cloud.h"
 #include "kernel.h"
 #include "profile.h"
+extern "C" int g_gpu_ao, g_gpu_smooth;  // (gpu/hw.cpp)
 
 namespace fs = std::filesystem;
 
@@ -60,9 +61,22 @@ void settings_load() {
     num("auto_focus", s.auto_focus);
     num("hud", s.hud);
     num("tex_filter", s.tex_filter);
+    num("hd_textures", s.hd_textures);
     num("item_stacks", s.stack_items);  // (a new key: on by default, whatever "stack_items" said)
     num("free_camera", s.free_camera);
     num("camera_invert_y", s.camera_invert_y);
+    num("widescreen", s.widescreen);
+    num("battle_speed", s.battle_speed);
+    num("battle_glow", s.battle_glow);
+    num("ambient_occlusion", s.ambient_occlusion);
+    num("model_smoothing", s.model_smoothing);
+    if (const char *w = getenv("RECOMP_WIDESCREEN")) s.widescreen = atoi(w) != 0;
+    if (const char *bs = getenv("RECOMP_BATTLE_SPEED")) s.battle_speed = atoi(bs);
+    s.battle_speed = std::clamp(s.battle_speed, 50, 300);
+    if (const char *bg = getenv("RECOMP_BATTLE_GLOW")) s.battle_glow = atoi(bg);
+    s.battle_glow = std::clamp(s.battle_glow, 0, 2);
+    g_gpu_ao = s.ambient_occlusion = s.ambient_occlusion != 0;
+    g_gpu_smooth = s.model_smoothing = s.model_smoothing != 0;
     s.scale = std::clamp(s.scale, 0, 4);
     s.layout = std::max(s.layout, 0);  // (the frontend clamps it to its layouts)
     s.speed = std::clamp(s.speed, 25, 400);
@@ -89,8 +103,11 @@ void settings_save() {
       << "\nforgive_unsaved=" << s.forgive_unsaved
       << "\npip=" << s.pip << "\npip_corner=" << s.pip_corner << "\npip_x=" << s.pip_x << "\npip_y=" << s.pip_y
       << "\npip_size=" << s.pip_size << "\nauto_focus=" << s.auto_focus << "\nhud=" << s.hud
-      << "\ntex_filter=" << s.tex_filter << "\nitem_stacks=" << s.stack_items << "\naim_speed=" << s.aim_speed
-      << "\nfree_camera=" << s.free_camera << "\ncamera_invert_y=" << s.camera_invert_y << "\n";
+      << "\ntex_filter=" << s.tex_filter << "\nhd_textures=" << s.hd_textures << "\nitem_stacks=" << s.stack_items << "\naim_speed=" << s.aim_speed
+      << "\nfree_camera=" << s.free_camera << "\ncamera_invert_y=" << s.camera_invert_y
+      << "\nwidescreen=" << s.widescreen << "\nbattle_speed=" << s.battle_speed
+      << "\nbattle_glow=" << s.battle_glow << "\nambient_occlusion=" << s.ambient_occlusion
+      << "\nmodel_smoothing=" << s.model_smoothing << "\n";
 }
 
 // ---- saves
