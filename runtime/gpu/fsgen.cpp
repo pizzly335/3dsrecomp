@@ -347,7 +347,7 @@ std::string fs_key(const DrawState &ds) {
     k.reserve(256);  // (most keys: one allocation)
     auto put = [&](u32 v) { k.append((const char *)&v, 4); };
     put(ds.need_shade | ds.wbuffer << 1 | (ds.scissor_mode == 1) << 2 | ds.depth_bits << 3 | ds.color_write << 9 |
-        hw_blend(ds) << 10 | ds.soft << 11 | (ds.fx & 3) << 12);
+        hw_blend(ds) << 10 | ds.soft << 11 | (ds.fx & 7) << 12);
     if (!ds.need_shade) return k;
     for (int i = 0; i < 3; i++) {
         const TexUnitState &t = ds.tex[i];
@@ -480,7 +480,7 @@ std::string gen_fs_body(const DrawState &ds, const FsOptions &opt, bool &hwb_out
         "    if (absm) { r = two ? abs(r) : max(r, 0.0); const float fl = floor(r * 256.0); idx = uint(clamp(fl, 0.0, 255.0)); delta = r * 256.0 - float(idx); }\n"
         "    else { const float fl = floor(r * 128.0); const int si = int(clamp(fl, -128.0, 127.0)); delta = r * 128.0 - float(si); idx = uint(si) & 255u; }\n"
         "    const float2 e = lut[s * 256 + idx]; return e.x + e.y * delta; }\n");
-    if ((ds.fx == 1 || ds.fx == 2) && ds.need_shade)
+    if ((ds.fx == 1 || ds.fx == 2 || ds.fx == 4) && ds.need_shade)
         g.f("static inline float fx_h(float2 p) { return fract(sin(dot(p, float2(127.1, 311.7))) * 43758.5453); }\n"
             "static inline float fx_n(float2 p) { const float2 i = floor(p); float2 f = fract(p); f = f * f * (3.0 - 2.0 * f);\n"
             "    return mix(mix(fx_h(i), fx_h(i + float2(1, 0)), f.x), mix(fx_h(i + float2(0, 1)), fx_h(i + float2(1, 1)), f.x), f.y); }\n"
@@ -499,7 +499,7 @@ std::string gen_fs_body(const DrawState &ds, const FsOptions &opt, bool &hwb_out
     if (cube)
         for (int f = 1; f < 6; f++) g.f(", texture2d<float> f%d [[texture(%d)]]", f, 2 + f);
     if (ds.soft && ds.need_shade) g.f(", depth2d<float, access::read> sdep [[texture(8)]]");
-    if ((ds.fx == 1 || ds.fx == 2) && ds.need_shade) g.f(", constant float4 &fxp [[buffer(3)]]");
+    if ((ds.fx == 1 || ds.fx == 2 || ds.fx == 4) && ds.need_shade) g.f(", constant float4 &fxp [[buffer(3)]]");
     g.f("%s) {\n    FOut o;\n", hwb || !ds.need_shade ? "" : ", float4 dstc [[color(0)]]");
     }
     // depth
@@ -649,6 +649,44 @@ std::string gen_fs_body(const DrawState &ds, const FsOptions &opt, bool &hwb_out
             "      tx0.rgb = uint3(saturate(rgb) * 255.0 + 0.5); }\n",
             coord, t.type == 3 ? " / tw" : "");
     }
+    if (ds.fx == 4 && !g.glsl && ds.need_tex[0] && !ds.tex[0].null_tex) {
+        // modern dust (smoke and dust puffs, soft_particles.txt): instead of a flat card that fades as a whole,
+        //   - erosion: the puff breaks into wisps from its thin edges, more as the game fades it (vertex alpha);
+        //   - volume lighting: lit where there is little dust above (screen up), shaded underneath, a soft rim;
+        //   - boiling: the detail turns slowly with time;
+        //   - grit: small sand grains falling out of the cloud, in screen space.
+        // fxp: x time (s), yz up on screen (target coordinates), w amount.
+        const TexUnitState &t = ds.tex[0];
+        const char *coord = t.coord == 0 ? "c0" : t.coord == 1 ? "c1" : "c2";
+        g.f("    { const float T = fxp.x; const float2 up = fxp.yz; const float K = fxp.w;\n"
+            "      const float2 uv = %s%s;\n"
+            "      const float a0 = float(tx0.a) / 255.0; float3 rgb = float3(tx0.rgb) / 255.0;\n"
+            "      const float va = saturate(col.w);\n"
+            "      const float2 q = uv * 26.0;\n"
+            "      const float nn = 0.65 * fx_fbm(q + float2(T * 0.30, -T * 0.22)) + 0.35 * fx_fbm(q * 2.3 - float2(T * 0.45, T * 0.2));\n"
+            "      const float er = a0 * (0.55 + 0.75 * va) + (nn - 0.5) * 0.95 * K;\n"
+            "      float a = a0 * smoothstep(0.02, 0.34, er) * (1.0 + 0.12 * K);\n"
+            "      const float2 du = (dfdx(uv) * up.x + dfdy(uv) * up.y) * (7.0 * u.rt.z);\n"
+            "      const float above = t0.sample(s0, uv + du, level(1.0)).a;\n"
+            "      const float lit = saturate(0.5 + 1.1 * (a0 - above) + 0.35 * (nn - 0.5));\n"
+            "      rgb *= mix(1.0, mix(0.72, 1.18, lit), K);\n"
+            "      rgb += K * 0.22 * smoothstep(0.15, 0.0, above) * smoothstep(0.05, 0.4, a0);\n"
+            "      const float2 p = in.pos.xy / u.rt.z; const float2 sd = float2(-up.y, up.x);\n"
+            "      float gr = 0.0;\n"
+            "      for (int L = 0; L < 2; L++) {\n"
+            "        const float cs = L == 0 ? 5.0 : 9.0, fall = L == 0 ? 26.0 : 44.0;\n"
+            "        const float2 g2 = float2(dot(p, sd) - T * fall * 0.25, dot(p, up) + T * fall) / cs;\n"
+            "        const float2 ci = floor(g2), f = g2 - ci; const float r = fx_h(ci + float2(13.0 * float(L), 7.0));\n"
+            "        if (r < 0.28) {\n"
+            "          const float2 d = (f - (float2(fx_h(ci + 1.7), fx_h(ci + 6.3)) * 0.5 + 0.25)) * cs;\n"
+            "          const float sz = (L == 0 ? 0.35 : 0.55) * (0.7 + 0.6 * fx_h(ci + 2.2));\n"
+            "          gr = max(gr, exp(-dot(d, d) / (sz * sz))); }\n"
+            "      }\n"
+            "      gr *= K * va * smoothstep(0.04, 0.2, a0) * (1.0 - smoothstep(0.55, 0.9, a0));\n"
+            "      rgb = mix(rgb, rgb * 0.55, gr); a = max(a, gr * 0.9);\n"
+            "      tx0 = uint4(uint3(saturate(rgb) * 255.0 + 0.5), uint(saturate(a) * 255.0 + 0.5)); }\n",
+            coord, t.type == 3 ? " / tw" : "");
+    }
     if (ds.lighting) gen_lighting(g, ds.light);
     // texture combiners
     g.f("    uint4 outc = unpack(u.tevc.x), buf = unpack(u.tevc.y), nxt = unpack(u.tevc.z);\n");
@@ -736,7 +774,7 @@ DrawState decode_key(const std::string &k) {
     ds.depth_bits = w >> 3 & 63;
     ds.color_write = w >> 9 & 1;
     ds.soft = w >> 11 & 1;
-    ds.fx = w >> 12 & 3;
+    ds.fx = w >> 12 & 7;
     if (!ds.need_shade) {
         ds.logic_op = (w >> 10 & 1) ? 3 : 0;  // reproduces hw_blend()
         return ds;

@@ -1,0 +1,3 @@
+# Soft shadows (runtime/gpu/metal.mm blur_surface): GPU copies sampled as a shadow texture, blurred first.
+# <hex guest address> <width> <height>
+18422800 256 256   battle ground shadow (silhouettes rendered from above at 0x18028000, copied here; the floor samples it)

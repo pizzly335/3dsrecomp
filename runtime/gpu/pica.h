@@ -348,8 +348,8 @@ struct DrawState {
     // (not PICA state) set by the Metal backend for a particle sprite drawn into a 3D scene: soft particles
     // (fsgen.cpp), faded where it meets the scene behind it
     bool soft = false;
-    // (not PICA state) set by the Metal backend: 1 = the procedural sand haze (fsgen.cpp), for the texture in
-    // games/<title id>/procedural_sand.txt
+    // (not PICA state) set by the Metal backend: procedural effect variants (fsgen.cpp): 1 sand haze, 2 magic,
+    // 3 the magic glow's emissive pass, 4 modern dust (metal.mm fx_draw)
     u8 fx = 0;
 };
 

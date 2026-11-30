@@ -304,3 +304,21 @@ fragment float4 k_mg_comp(RVOut in [[stage_in]], texture2d<float, access::sample
     col += sp * mix(hue, float3(1.0, 0.97, 0.88), 0.55) * 1.8;
     return float4(col, 0.0);
 }
+
+// soft shadows (metal.mm blur_surface): a separable gaussian, p.xy the direction, p.z sigma in pixels
+kernel void k_shadow_blur(texture2d<float, access::read> i [[texture(0)]], texture2d<float, access::write> o [[texture(1)]],
+                          constant float4 &p [[buffer(0)]], uint2 gid [[thread_position_in_grid]]) {
+    const int W = int(o.get_width()), H = int(o.get_height());
+    if (int(gid.x) >= W || int(gid.y) >= H) return;
+    const float sg = max(p.z, 0.5);
+    const int R = min(int(ceil(sg * 2.5)), 32);
+    const int2 dir = int2(p.xy);
+    float4 s = float4(0.0);
+    float w = 0.0;
+    for (int k = -R; k <= R; k++) {
+        const float g = exp(-float(k * k) / (2.0 * sg * sg));
+        s += i.read(uint2(clamp(int2(gid) + dir * k, int2(0), int2(W - 1, H - 1)))) * g;
+        w += g;
+    }
+    o.write(s / w, gid);
+}

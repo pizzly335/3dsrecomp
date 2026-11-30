@@ -178,6 +178,7 @@ std::atomic<u32> want_scale{0};  // scale change requested by set_scale(), appli
 id<MTLRenderPipelineState> p_rcolor, p_rdepth;  // restore a multisampled target from its resolved copy
 id<MTLComputePipelineState> k_ao, k_ao_blur;
 id<MTLComputePipelineState> k_mg_down, k_mg_blur;  // magic glow
+id<MTLComputePipelineState> k_shadow_blur;          // soft shadows
 id<MTLRenderPipelineState> p_mg_comp;
 id<MTLComputePipelineState> k_sm_acc, k_sm_proj, k_sm_borrow, k_sm_refine;  // model smoothing (shaders/smooth.metal)
 id<MTLRenderPipelineState> p_ao_mul;  // multiplies a target's colour by the AO
@@ -513,16 +514,18 @@ bool listed_texture(const TexEntry *e, const char *file) {
 }
 bool soft_texture(const TexEntry *e) { return listed_texture(e, "soft_particles.txt"); }
 // procedural effect variants (fsgen.cpp, DrawState::fx) for draws whose first texture is listed:
-// 1 the sand haze (procedural_sand.txt, GPU_SAND=0 off), 2 magic runes (procedural_magic.txt, GPU_MAGIC=0 off)
+// 1 the sand haze (procedural_sand.txt, GPU_SAND=0 off), 2 magic runes (procedural_magic.txt, GPU_MAGIC=0 off),
+// 4 modern dust (the smoke and dust puffs of soft_particles.txt, GPU_DUST=0 off, GPU_DUST_AMOUNT)
 u8 fx_draw(const DrawState &d) {
     if (!d.need_shade || !d.need_tex[0] || d.tex[0].null_tex || d.tex[0].surf || d.tex[0].type != 0) return 0;
     auto on = [](const char *env) {
         const char *e = getenv(env);
         return !e || atoi(e) != 0;
     };
-    static const bool sand_on = on("GPU_SAND"), magic_on = on("GPU_MAGIC");
+    static const bool sand_on = on("GPU_SAND"), magic_on = on("GPU_MAGIC"), dust_on = on("GPU_DUST");
     if (sand_on && listed_texture(d.tex[0].face[0], "procedural_sand.txt")) return 1;
     if (magic_on && listed_texture(d.tex[0].face[0], "procedural_magic.txt")) return 2;
+    if (dust_on && listed_texture(d.tex[0].face[0], "soft_particles.txt")) return 4;  // modern dust
     return 0;
 }
 bool soft_draw(const DrawState &d) {
@@ -1956,6 +1959,7 @@ bool metal_init() {
         }
         if (!k_ao || !k_ao_blur || !p_ao_mul) LOG("gpu metal: ambient occlusion unavailable\n");
         k_mg_down = [dev newComputePipelineStateWithFunction:[lib newFunctionWithName:@"k_mg_down"] error:&err];
+        k_shadow_blur = [dev newComputePipelineStateWithFunction:[lib newFunctionWithName:@"k_shadow_blur"] error:&err];
         k_mg_blur = [dev newComputePipelineStateWithFunction:[lib newFunctionWithName:@"k_mg_blur"] error:&err];
         {
             MTLRenderPipelineDescriptor *pd = [MTLRenderPipelineDescriptor new];
@@ -2167,6 +2171,65 @@ void smooth_encode(id<MTLCommandBuffer> cb, const Slice &gbuf, const Slice &cbuf
     [ce endEncoding];
 }
 
+// ---------------------------------------------------------------- soft shadows
+// Awakening's character shadows are a silhouette texture the game renders from above and copies to a GPU surface
+// that the floor samples. At internal scale they are razor sharp; listed surfaces (games/<title id>/soft_shadow.txt:
+// "<hex address> <width> <height>") are blurred before they are sampled (GPU_SOFT_SHADOW=0 off,
+// GPU_SOFT_SHADOW_PX: sigma in original texels, default 1.5).
+struct ShadowSurf {
+    u32 addr, w, h;
+};
+const std::vector<ShadowSurf> &shadow_list() {
+    static std::vector<ShadowSurf> v;
+    static bool loaded = false;
+    if (loaded) return v;
+    loaded = true;
+    const char *e = getenv("GPU_SOFT_SHADOW");
+    if (e && !atoi(e)) return v;
+    for (const std::string &p : {g_game.dir + "/soft_shadow.txt",
+                                 std::string(RECOMP_SOURCE_DIR) + "/games/" + title_id_hex() + "/soft_shadow.txt"}) {
+        FILE *f = fopen(p.c_str(), "r");
+        if (!f) continue;
+        char line[256];
+        while (fgets(line, sizeof line, f)) {
+            ShadowSurf s{};
+            if (line[0] != '#' && sscanf(line, "%x %u %u", &s.addr, &s.w, &s.h) == 3) v.push_back(s);
+        }
+        fclose(f);
+        LOG("gpu metal: %zu soft shadow surfaces (%s)\n", v.size(), p.c_str());
+        break;
+    }
+    return v;
+}
+bool soft_shadow_surface(u32 addr, u32 w, u32 h) {
+    for (const ShadowSurf &s : shadow_list())
+        if (s.addr == addr && s.w == w && s.h == h) return true;
+    return false;
+}
+id<MTLTexture> blur_surface(id<MTLTexture> src, id<MTLCommandBuffer> cb) {
+    if (!k_shadow_blur) return src;
+    static const float sig = getenv("GPU_SOFT_SHADOW_PX") ? (float)atof(getenv("GPU_SOFT_SHADOW_PX")) : 1.5f;
+    MTLTextureDescriptor *d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:src.pixelFormat width:src.width
+                                                                                height:src.height mipmapped:NO];
+    d.storageMode = MTLStorageModePrivate;
+    d.usage = MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite;
+    id<MTLTexture> mid = [dev newTextureWithDescriptor:d], out = [dev newTextureWithDescriptor:d];
+    id<MTLComputeCommandEncoder> ce = [cb computeCommandEncoder];
+    label(ce, "soft shadow");
+    [ce setComputePipelineState:k_shadow_blur];
+    const float px[2][4] = {{1, 0, sig * (float)S, 0}, {0, 1, sig * (float)S, 0}};
+    [ce setTexture:src atIndex:0];
+    [ce setTexture:mid atIndex:1];
+    [ce setBytes:px[0] length:16 atIndex:0];
+    dispatch2d(ce, (u32)src.width, (u32)src.height);
+    [ce setTexture:mid atIndex:0];
+    [ce setTexture:out atIndex:1];
+    [ce setBytes:px[1] length:16 atIndex:0];
+    dispatch2d(ce, (u32)src.width, (u32)src.height);
+    [ce endEncoding];
+    return out;
+}
+
 // ---------------------------------------------------------------- magic glow
 // The draws of listed spell textures (procedural_magic.txt, fx 2) are drawn again after the pass into an emissive
 // target (fx 3: premultiplied, added up, depth-tested against the scene without writing), which is reduced to a
@@ -2327,8 +2390,8 @@ void metal_flush(const RTConfig &rt, const MBatch &mb) {
             LOG("ptrace   #%d (p%d) vp %.0fx%.0f@%.0f,%.0f sc%u %d,%d-%d,%d\n", di, di - fd_post, d.vp_hw * 2, d.vp_hh * 2, d.vp_x, d.vp_y,
                 d.scissor_mode, d.sc_x1, d.sc_y1, d.sc_x2, d.sc_y2);
             di++;
-            LOG("ptrace   draw n=%u blend=%d eq=%u/%u f=%u,%u/%u,%u bc=%08x depth t%d w%d f%u wbuf%d %.4g,%.4g cw=%d shade=%d tev=%u%s%s\n",
-                sg.count, d.blend, d.eq_rgb, d.eq_a, d.sf_rgb, d.df_rgb, d.sf_a, d.df_a, d.blend_color, d.depth_test,
+            LOG("ptrace   draw n=%u lit=%d blend=%d eq=%u/%u f=%u,%u/%u,%u bc=%08x depth t%d w%d f%u wbuf%d %.4g,%.4g cw=%d shade=%d tev=%u%s%s\n",
+                sg.count, d.lighting, d.blend, d.eq_rgb, d.eq_a, d.sf_rgb, d.df_rgb, d.sf_a, d.df_a, d.blend_color, d.depth_test,
                 d.depth_write, d.depth_func, d.wbuffer, d.depth_scale, d.depth_offset, d.color_write, d.need_shade, d.tev_count,
                 d.skip ? " SKIP" : "", tx);
         }
@@ -2514,12 +2577,23 @@ void metal_flush(const RTConfig &rt, const MBatch &mb) {
 
         if (!sm_segs.empty()) smooth_encode(cb, gbuf, cbuf, ibuf, sm_segs, sm_n);
         std::unordered_map<u64, id<MTLTexture>> surf_tex;
+        std::unordered_set<const void *> blurred;
         id<MTLComputeCommandEncoder> snap_ce = nil;
         for (const MSeg &seg : mb.segs)
             for (const TexUnitState &t : seg.ds->tex)
                 if (t.surf && !surf_decoded.count(surf_key(t)) && !surf_tex.count(surf_key(t)))
                     surf_tex[surf_key(t)] = surface_snapshot(t.surf_addr, t.w, t.h, t.surf_fmt, t.surf_levels, cb, snap_ce);
         if (snap_ce) [snap_ce endEncoding];
+        // soft shadows: GPU copies the game uses as a shadow texture (soft_shadow.txt) are sampled blurred
+        for (const MSeg &seg : mb.segs)
+            for (const TexUnitState &t : seg.ds->tex)
+                if (t.surf && soft_shadow_surface(t.surf_addr, t.w, t.h)) {
+                    auto it = surf_tex.find(surf_key(t));
+                    if (it != surf_tex.end() && it->second && !blurred.count((__bridge const void *)it->second)) {
+                        it->second = blur_surface(it->second, cb);
+                        blurred.insert((__bridge const void *)it->second);
+                    }
+                }
         if (!snap_mips.empty()) {
             id<MTLBlitCommandEncoder> be = [cb blitCommandEncoder];
             label(be, "snapshot levels");
@@ -2800,6 +2874,12 @@ void metal_flush(const RTConfig &rt, const MBatch &mb) {
                 const std::array<float, 2> up = magic_up();
                 const float fxp[4] = {(float)((double)g_frame.load(std::memory_order_relaxed) / 60.0), up[0], up[1],
                                       magic_amount()};
+                [re setFragmentBytes:fxp length:sizeof fxp atIndex:3];
+            }
+            if (fx == 4) {
+                static const float amount = getenv("GPU_DUST_AMOUNT") ? (float)atof(getenv("GPU_DUST_AMOUNT")) : 1.0f;
+                const std::array<float, 2> up = magic_up();
+                const float fxp[4] = {(float)((double)g_frame.load(std::memory_order_relaxed) / 60.0), up[0], up[1], amount};
                 [re setFragmentBytes:fxp length:sizeof fxp atIndex:3];
             }
             if (fx == 1) {
