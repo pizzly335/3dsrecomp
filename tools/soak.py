@@ -75,6 +75,9 @@ def soak(gamedir, seed, args):
     src = gametest.find_checkpoint_save(args.checkpoints, tid)
     if src:
         shutil.copytree(src, os.path.join(d, 'save', tid, 'savedata'))
+    if args.settings:  # (your own settings: widescreen, scale, effects as you play)
+        os.makedirs(os.path.join(d, 'save', tid), exist_ok=True)
+        shutil.copy(args.settings, os.path.join(d, 'save', tid, 'settings.ini'))
     # (the seed of a game's input: stable across runs, so a run can be played again)
     script = random_input(random.Random(seed * 1000 + sum(name.encode()) % 1000), args.frames)
     open(os.path.join(d, 'input.txt'), 'w').write(script)
@@ -87,7 +90,7 @@ def soak(gamedir, seed, args):
                 'RECOMP_SHOT': str(args.frames // 4), 'RECOMP_SWKBD_TEXT': 'Ann'})
     try:
         rc = subprocess.run([exe, gamedir], cwd=d, env=env, stdout=open(os.path.join(d, 'run.log'), 'w'),
-                            stderr=subprocess.STDOUT, timeout=args.frames / 60 * 2 + 300).returncode
+                            stderr=subprocess.STDOUT, timeout=args.frames / 60 * args.slowdown + 300).returncode
         status = 'ok' if rc == 0 else 'exit code %d' % rc
     except subprocess.TimeoutExpired:
         status = 'timed out'
@@ -104,6 +107,10 @@ def main():
     ap.add_argument('--seeds', default='1', help='comma-separated seeds: a run per seed and game')
     ap.add_argument('--checkpoints', default=os.environ.get('RECOMP_TEST_CHECKPOINTS'),
                     help='the folder holding your Checkpoint backups')
+    ap.add_argument('--slowdown', type=float, default=2,
+                    help='a run may take this many times real time before it counts as hung (default 2; more for '
+                         'runs at background priority)')
+    ap.add_argument('--settings', help='a settings.ini each run starts with (e.g. your own)')
     ap.add_argument('-j', '--jobs', type=int, default=max(1, min(4, (os.cpu_count() or 2) // 4)))
     args = ap.parse_args()
     games = sorted(set(gametest.find_games().values()))
