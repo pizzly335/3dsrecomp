@@ -8,6 +8,10 @@
 #include "../service.h"
 #include "services.h"
 
+namespace gpu {
+void texcache_note_picture(u32 paddr, u32 unit, u32 gap, u32 lines, u32 bpp);
+}
+
 namespace kernel {
 
 namespace {
@@ -251,6 +255,10 @@ struct Y2r : Service {
                     st.u.addr, st.v.addr, st.yuyv.addr, st.dst.addr, st.dst.unit, st.dst.gap);
             }
             convert();
+            // a picture in tiles inside a wider texture: the GPU repeats its edges over the bytes it never wrote
+            if (st.block && st.dst.unit > 0 && st.dst.gap > 0)
+                gpu::texcache_note_picture(mem::vaddr_to_paddr(st.dst.addr), (u32)st.dst.unit, (u32)st.dst.gap, st.lines,
+                                           st.output == RGB32 ? 4 : st.output == RGB24 ? 3 : 2);
             done->signal();
             ipc.ok();
             break;

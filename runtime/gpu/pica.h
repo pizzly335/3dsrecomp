@@ -171,6 +171,12 @@ u32 texture_level_bytes(u32 w, u32 h, u32 fmt);
 u32 decode_etc1_texel(u64 block, u32 x, u32 y);  // x,y within 4x4, y=0 top row in memory
 const TexEntry *texcache_get(u32 addr, u32 w, u32 h, u32 fmt, u32 levels);
 void texcache_invalidate(u32 paddr, u32 size);
+// a picture written in 8x8 tiles into part of a larger texture (y2r: a video frame, 400x240 in 512x256): its first
+// tile at paddr, unit bytes of tiles per strip of 8 lines with gap bytes skipped after each, lines lines, bpp bytes a
+// pixel. A texture decoded around it gets its edges repeated a texel outwards, as the bytes there are never written:
+// the 3DS samples the picture at texel centres, a scaled-up render also between them, so bilinear filtering would
+// mix in what lies past the picture's last column and row (a dotted border).
+void texcache_note_picture(u32 paddr, u32 unit, u32 gap, u32 lines, u32 bpp);
 void texcache_new_epoch();
 void texcache_trim();
 
@@ -594,6 +600,7 @@ inline bool hw_defer_transfer(u32 in_paddr, u32 out_paddr, u32 in_dims, u32 out_
 inline void hw_display_transfer(u32 in_paddr, u32 out_paddr, u32 in_dims, u32 out_dims, u32 flags) {
     if (g_hw) g_hw->display_transfer(in_paddr, out_paddr, in_dims, out_dims, flags);
 }
+extern std::atomic<long long> g_hd_cache_budget;  // bytes (set_hd_cache_mb); -1 until set
 inline bool hw_gpu_made(u32 paddr, u32 size) { return g_hw && g_hw->gpu_made(paddr, size); }
 inline void hw_note_gpu_output(u32 paddr, u32 size) { if (g_hw) g_hw->note_gpu_output(paddr, size); }
 // frames (VBlanks) so far: guest memory the GPU caches (decoded textures, render targets) is hashed again at most once

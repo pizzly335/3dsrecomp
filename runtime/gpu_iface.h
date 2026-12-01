@@ -58,6 +58,10 @@ void set_texture_filter(int mode);
 int texture_filter_count();                 // modes, including 0 (off)
 const char *texture_filter_name(int mode);  // "Off", "Sharp", "Smooth"
 void set_hd_textures(bool on);              // 4x HD texture / vector font replacements (<gamedir>/hdtextures/)
+// memory kept for HD textures loaded before (they come back in later battles without loading again), in MB:
+// 0 auto (hd_cache_auto_mb), -1 none. GPU_HD_CACHE_MB=<mb> at launch overrides it. Any thread; the next load applies it.
+void set_hd_cache_mb(int mb);
+int hd_cache_auto_mb();  // an eighth of RAM, at most 4 GB
 // (Metal) clear render targets to transparent after each display transfer from them, before the next draw into
 // them (see runtime/gpu/metal.mm)
 void set_clear_after_top_transfer(bool on);

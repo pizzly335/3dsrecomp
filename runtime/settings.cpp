@@ -62,6 +62,7 @@ void settings_load() {
     num("hud", s.hud);
     num("tex_filter", s.tex_filter);
     num("hd_textures", s.hd_textures);
+    num("hd_cache_mb", s.hd_cache_mb);
     num("item_stacks", s.stack_items);  // (a new key: on by default, whatever "stack_items" said)
     num("free_camera", s.free_camera);
     num("camera_invert_y", s.camera_invert_y);
@@ -103,7 +104,7 @@ void settings_save() {
       << "\nforgive_unsaved=" << s.forgive_unsaved
       << "\npip=" << s.pip << "\npip_corner=" << s.pip_corner << "\npip_x=" << s.pip_x << "\npip_y=" << s.pip_y
       << "\npip_size=" << s.pip_size << "\nauto_focus=" << s.auto_focus << "\nhud=" << s.hud
-      << "\ntex_filter=" << s.tex_filter << "\nhd_textures=" << s.hd_textures << "\nitem_stacks=" << s.stack_items << "\naim_speed=" << s.aim_speed
+      << "\ntex_filter=" << s.tex_filter << "\nhd_textures=" << s.hd_textures << "\nhd_cache_mb=" << s.hd_cache_mb << "\nitem_stacks=" << s.stack_items << "\naim_speed=" << s.aim_speed
       << "\nfree_camera=" << s.free_camera << "\ncamera_invert_y=" << s.camera_invert_y
       << "\nwidescreen=" << s.widescreen << "\nbattle_speed=" << s.battle_speed
       << "\nbattle_glow=" << s.battle_glow << "\nambient_occlusion=" << s.ambient_occlusion

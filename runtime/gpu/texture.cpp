@@ -1,5 +1,6 @@
 // Texture decoding (all PICA formats incl. ETC1/ETC1A4, morton tiling), decoded-texture cache and
 // texel sampling (wrap modes, border, nearest/bilinear, mipmaps, cube maps, shadow textures).
+#include <mutex>
 #include <unordered_map>
 
 #include "gpu/pica.h"
@@ -170,6 +171,58 @@ void texcache_invalidate(u32 paddr, u32 size) {
     }
 }
 
+namespace {
+struct Picture {
+    u32 paddr = 0, unit = 0, gap = 0, lines = 0, bpp = 0;
+    u64 frame = 0;
+};
+std::mutex pic_mtx;
+Picture pics[8];
+u32 pic_next = 0;
+
+// level 0 of a w x h texture at addr (bytes at p), with the edges of a recent picture inside it repeated a texel
+// outwards; null if no picture lies in it
+const u8 *pad_pictures(const u8 *p, u32 addr, u32 w, u32 h, u32 fmt, std::vector<u8> &buf) {
+    const u32 size = texture_level_bytes(w, h, fmt);
+    const u64 now = g_frame.load(std::memory_order_relaxed);
+    Picture pc;
+    {
+        std::lock_guard<std::mutex> lk(pic_mtx);
+        for (const Picture &c : pics)
+            if (c.bpp && c.paddr >= addr && c.paddr < addr + size && c.frame + 120 > now && (!pc.bpp || c.frame > pc.frame)) pc = c;
+    }
+    const u32 bpp = pc.bpp, tile = 64 * bpp, pitch = w * 8 * bpp;
+    if (!bpp || size != w * h * bpp || pc.unit + pc.gap != pitch || pc.unit % tile) return nullptr;
+    const u32 off = pc.paddr - addr;
+    if (off % tile) return nullptr;
+    const u32 x0 = off % pitch / tile * 8, x1 = x0 + pc.unit / tile * 8, y0 = off / pitch * 8, y1 = y0 + pc.lines;
+    if (x1 > w || y1 > h || (x0 == 0 && x1 == w && y0 == 0 && y1 == h)) return nullptr;
+    buf.assign(p, p + size);
+    auto cp = [&](u32 fx, u32 fy, u32 tx, u32 ty) {
+        memcpy(&buf[tiled_offset(tx, ty, w, bpp)], &buf[tiled_offset(fx, fy, w, bpp)], bpp);
+    };
+    for (u32 y = y0; y < y1; y++) {
+        if (x1 < w) cp(x1 - 1, y, x1, y);
+        if (x0 > 0) cp(x0, y, x0 - 1, y);
+    }
+    for (u32 x = x0 > 0 ? x0 - 1 : 0; x < std::min(x1 + 1, w); x++) {
+        if (y1 < h) cp(x, y1 - 1, x, y1);
+        if (y0 > 0) cp(x, y0, x, y0 - 1);
+    }
+    return buf.data();
+}
+}  // namespace
+
+void texcache_note_picture(u32 paddr, u32 unit, u32 gap, u32 lines, u32 bpp) {
+    std::lock_guard<std::mutex> lk(pic_mtx);
+    for (Picture &c : pics)  // (the same buffer again: refreshed)
+        if (c.paddr == paddr && c.bpp) {
+            c = {paddr, unit, gap, lines, bpp, g_frame.load(std::memory_order_relaxed)};
+            return;
+        }
+    pics[pic_next++ % 8] = {paddr, unit, gap, lines, bpp, g_frame.load(std::memory_order_relaxed)};
+}
+
 const TexEntry *texcache_get(u32 addr, u32 w, u32 h, u32 fmt, u32 levels) {
     if (w < 8 || h < 8 || fmt > 13) return nullptr;
     u64 key = ((u64)addr << 32) ^ ((u64)w << 20) ^ ((u64)h << 8) ^ (fmt << 4) ^ levels;
@@ -202,7 +255,9 @@ const TexEntry *texcache_get(u32 addr, u32 w, u32 h, u32 fmt, u32 levels) {
             im.w = w >> l;
             im.h = h >> l;
             im.data.resize(im.w * im.h);
-            if (im.w >= 8 && im.h >= 8) texture_decode(p + off, im.w, im.h, fmt, im.data.data());
+            thread_local std::vector<u8> padded;
+            const u8 *src = l == 0 ? pad_pictures(p, addr, w, h, fmt, padded) : nullptr;
+            if (im.w >= 8 && im.h >= 8) texture_decode(src ? src : p + off, im.w, im.h, fmt, im.data.data());
             off += texture_level_bytes(im.w, im.h, fmt);
             total_bytes += im.data.size() * 4;
         }

@@ -709,6 +709,7 @@ struct MTex {
     int req = 0;               // texture filter requested when it was made (0: none)
     u32 ul = 0;                // log2 of the upscale factor (0: not upscaled)
     bool hd = false;           // loaded from an authored .hdtex replacement
+    bool hd_wait = false;      // an .hdtex for it is being read on a worker thread: ask again (try_load_hd_texture)
     u32 wraps = 0;             // wrap modes of the neighbourhood it was upscaled with
     size_t bytes = 0;          // GPU memory of an upscaled texture (with src and mid)
     u64 last_use = 0;          // flush_no
@@ -735,7 +736,7 @@ struct HdTexHeader {
     u32 raw_bytes, comp_bytes;
 };
 
-id<MTLTexture> try_load_hd_texture(const TexEntry *e, u32 *out_ul) {
+id<MTLTexture> try_load_hd_texture(const TexEntry *e, u32 *out_ul, bool *pending = nullptr) {
     // Mipmapped textures (3D models, maps) work too: the file's name hashes all of the game's levels, as uploaded;
     // the HD level 0 is loaded and the whole mip chain is rebuilt from it on the GPU.
     if (!e || !e->size) return nil;
@@ -775,27 +776,80 @@ id<MTLTexture> try_load_hd_texture(const TexEntry *e, u32 *out_ul) {
         }
         return nil;
     }
-    std::string path = g_game.dir + "/hdtextures/" + fname;
-    FILE *f = fopen(path.c_str(), "rb");
-    if (!f) return nil;
-    HdTexHeader hdr{};
-    if (fread(&hdr, 1, sizeof hdr, f) != sizeof hdr || memcmp(hdr.magic, "HDTX", 4) != 0 ||
-        hdr.version != 1 || hdr.base_w != e->w || hdr.base_h != e->h ||
-        (hdr.channels != 1 && hdr.channels != 4) || (hdr.scale != 2 && hdr.scale != 4 && hdr.scale != 8) ||
-        hdr.levels == 0 || hdr.raw_bytes == 0 || hdr.comp_bytes == 0) {
-        fclose(f);
+    // HD textures loaded before stay in memory by content (the file name), not by where the game keeps them: a
+    // unit's textures land at other addresses in its next battle, and the GPU texture cache (by address) has let them
+    // go by then. Least recently used ones go beyond the budget (set_hd_cache_mb: the menu's "HD texture memory").
+    struct HdCached {
+        id<MTLTexture> tex;
+        u32 ul;
+        size_t bytes;
+        u64 used;
+    };
+    static std::unordered_map<std::string, HdCached> hd_cache;
+    static size_t hd_cache_bytes = 0;
+    static u64 hd_tick = 0;
+    if (auto ci = hd_cache.find(fname); ci != hd_cache.end()) {
+        ci->second.used = ++hd_tick;
+        *out_ul = ci->second.ul;
+        return ci->second.tex;
+    }
+    // The file is read and decompressed on a worker thread: doing it here stalled the frame (a battle's start loads
+    // a few dozen at once). Until it is ready the caller keeps the original texture and asks again
+    // (*pending; MTex::hd_wait). Deterministic runs (tests) and GPU_HD_SYNC=1 wait for it instead.
+    struct HdJob {
+        std::atomic<int> state{0};  // 0 reading, 1 ready, 2 failed
+        HdTexHeader hdr{};
+        std::vector<u8> raw;
+    };
+    static std::mutex jobs_mtx;
+    static std::unordered_map<std::string, std::shared_ptr<HdJob>> jobs;
+    static const bool sync_load = getenv("GPU_HD_SYNC") || getenv("RECOMP_DETERMINISTIC");
+    std::shared_ptr<HdJob> job;
+    {
+        std::lock_guard<std::mutex> lk(jobs_mtx);
+        auto it = jobs.find(fname);
+        if (it != jobs.end()) {
+            job = it->second;
+        } else {
+            job = std::make_shared<HdJob>();
+            jobs[fname] = job;
+            const std::string path = g_game.dir + "/hdtextures/" + fname;
+            const u32 bw = e->w, bh = e->h;
+            dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+                HdJob &j = *job;
+                FILE *f = fopen(path.c_str(), "rb");
+                HdTexHeader &h = j.hdr;
+                bool ok = f && fread(&h, 1, sizeof h, f) == sizeof h && memcmp(h.magic, "HDTX", 4) == 0 &&
+                          h.version == 1 && h.base_w == bw && h.base_h == bh && (h.channels == 1 || h.channels == 4) &&
+                          (h.scale == 2 || h.scale == 4 || h.scale == 8) && h.levels && h.raw_bytes && h.comp_bytes;
+                std::vector<u8> comp;
+                if (ok) {
+                    comp.resize(h.comp_bytes);
+                    ok = fread(comp.data(), 1, h.comp_bytes, f) == h.comp_bytes;
+                }
+                if (f) fclose(f);
+                if (ok) {
+                    j.raw.resize(h.raw_bytes);
+                    ok = compression_decode_buffer(j.raw.data(), j.raw.size(), comp.data(), comp.size(), nullptr,
+                                                   COMPRESSION_LZFSE) == h.raw_bytes;
+                }
+                j.state.store(ok ? 1 : 2, std::memory_order_release);
+            });
+        }
+    }
+    if (sync_load)
+        while (job->state.load(std::memory_order_acquire) == 0) std::this_thread::yield();
+    if (job->state.load(std::memory_order_acquire) == 0) {
+        if (pending) *pending = true;
         return nil;
     }
-    std::vector<u8> comp(hdr.comp_bytes);
-    if (fread(comp.data(), 1, hdr.comp_bytes, f) != hdr.comp_bytes) {
-        fclose(f);
-        return nil;
+    {
+        std::lock_guard<std::mutex> lk(jobs_mtx);
+        jobs.erase(fname);
     }
-    fclose(f);
-    std::vector<u8> raw(hdr.raw_bytes);
-    const size_t dec_n = compression_decode_buffer(raw.data(), raw.size(), comp.data(), comp.size(),
-                                                   nullptr, COMPRESSION_LZFSE);
-    if (dec_n != hdr.raw_bytes) return nil;
+    if (job->state.load() != 1) return nil;
+    const HdTexHeader hdr = job->hdr;
+    std::vector<u8> raw = std::move(job->raw);
 
     const u32 W = e->w * hdr.scale, H = e->h * hdr.scale;
     const MTLPixelFormat pf = hdr.channels == 1 ? MTLPixelFormatA8Unorm : MTLPixelFormatRGBA8Unorm;
@@ -836,6 +890,24 @@ id<MTLTexture> try_load_hd_texture(const TexEntry *e, u32 *out_ul) {
     }
     *out_ul = hdr.scale == 8 ? 3 : hdr.scale == 4 ? 2 : 1;  // (8x: very magnified effects, fx_haze.py)
     LOG("gpu metal: loaded %ux HD texture %s (%ux%u)\n", hdr.scale, fname, W, H);
+    if (g_hd_cache_budget.load() < 0) set_hd_cache_mb(0);  // (not set by the frontend: auto)
+    const size_t hd_budget = (size_t)g_hd_cache_budget.load();
+    if (hd_budget) {
+        const size_t bytes = (size_t)W * H * hdr.channels * (nlev > 1 ? 4 : 3) / 3;  // (a mip chain: a third more)
+        hd_cache[fname] = {t, *out_ul, bytes, ++hd_tick};
+        hd_cache_bytes += bytes;
+        while (hd_cache_bytes > hd_budget && hd_cache.size() > 1) {  // (the new one stays)
+            auto lru = hd_cache.begin();
+            for (auto it = hd_cache.begin(); it != hd_cache.end(); ++it)
+                if (it->second.used < lru->second.used) lru = it;
+            hd_cache_bytes -= lru->second.bytes;
+            hd_cache.erase(lru);  // (still drawn: the GPU texture cache keeps it alive)
+        }
+    }
+    else if (!hd_cache.empty()) {  // (turned off)
+        hd_cache.clear();
+        hd_cache_bytes = 0;
+    }
     return t;
 }
 u64 flush_no = 0;
@@ -935,15 +1007,16 @@ id<MTLTexture> get_texture(const TexEntry *e, const TexUnitState *up = nullptr, 
     if (!e || e->lv.empty() || e->lv[0].data.empty()) return nil;
     MTex &m = tex_cache[tex_key(*e)];
     const int want = (up ? tf_mode : 0) | (up && hd_on ? 0x100 : 0);
-    if (m.tex && m.hash == e->hash && m.req == want) {
+    if (m.tex && m.hash == e->hash && m.req == want && !m.hd_wait) {
         m.last_use = flush_no;
         if (ul) *ul = m.ul;
         if (is_hd) *is_hd = m.hd;
         return m.tex;
     }
+    bool hd_pending = false;
     if (up && hd_on) {
         u32 hd_ul = 0;
-        if (id<MTLTexture> ht = try_load_hd_texture(e, &hd_ul)) {
+        if (id<MTLTexture> ht = try_load_hd_texture(e, &hd_ul, &hd_pending)) {
             tf_bytes -= m.bytes;
             m = {};
             m.tex = ht;
@@ -956,7 +1029,19 @@ id<MTLTexture> get_texture(const TexEntry *e, const TexUnitState *up = nullptr, 
             if (is_hd) *is_hd = true;
             return m.tex;
         }
+        if (hd_pending && m.tex && m.hash == e->hash && m.req == want) {  // the original meanwhile
+            m.last_use = flush_no;
+            if (ul) *ul = m.ul;
+            if (is_hd) *is_hd = m.hd;
+            return m.tex;
+        }
     }
+    // (whatever is made below, ask for the HD file again while it is being read)
+    struct HdWait {
+        MTex &m;
+        bool v;
+        ~HdWait() { m.hd_wait = v; }
+    } hd_wait_guard{m, hd_pending};
     const double t0 = log_timing ? now_ms() : 0;
     const bool changed = m.tex && m.hash != e->hash;
     if (changed) m.changes++;
@@ -2196,6 +2281,23 @@ bool a2c_draw(const DrawState &d) {
            hw_blend(d);
 }
 
+// ---------------------------------------------------------------- scratch textures for the extra passes
+// kept and reused by role and size (a new texture each frame stalls and churns memory; later command buffers are
+// ordered after earlier ones, so reusing them is safe)
+id<MTLTexture> scratch_tex(int role, MTLPixelFormat pf, NSUInteger w, NSUInteger h) {
+    static std::unordered_map<u64, id<MTLTexture>> cache;
+    const u64 k = (u64)role << 56 ^ (u64)pf << 40 ^ (u64)w << 20 ^ (u64)h;
+    id<MTLTexture> __strong &t = cache[k];
+    if (!t) {
+        MTLTextureDescriptor *d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:pf width:w height:h
+                                                                                 mipmapped:NO];
+        d.storageMode = MTLStorageModePrivate;
+        d.usage = MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite;
+        t = [dev newTextureWithDescriptor:d];
+    }
+    return t;
+}
+
 // ---------------------------------------------------------------- soft shadows
 // Awakening's character shadows are a silhouette texture the game renders from above and copies to a GPU surface
 // that the floor samples. At internal scale they are razor sharp; listed surfaces (games/<title id>/soft_shadow.txt:
@@ -2234,11 +2336,8 @@ bool soft_shadow_surface(u32 addr, u32 w, u32 h) {
 id<MTLTexture> blur_surface(id<MTLTexture> src, id<MTLCommandBuffer> cb) {
     if (!k_shadow_blur) return src;
     static const float sig = getenv("GPU_SOFT_SHADOW_PX") ? (float)atof(getenv("GPU_SOFT_SHADOW_PX")) : 1.5f;
-    MTLTextureDescriptor *d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:src.pixelFormat width:src.width
-                                                                                height:src.height mipmapped:NO];
-    d.storageMode = MTLStorageModePrivate;
-    d.usage = MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite;
-    id<MTLTexture> mid = [dev newTextureWithDescriptor:d], out = [dev newTextureWithDescriptor:d];
+    id<MTLTexture> mid = scratch_tex(1, src.pixelFormat, src.width, src.height),
+                   out = scratch_tex(2, src.pixelFormat, src.width, src.height);
     xstats.shadow_blurs++;
     id<MTLComputeCommandEncoder> ce = [cb computeCommandEncoder];
     label(ce, "soft shadow");
@@ -2292,11 +2391,7 @@ id<MTLTexture> bloom_surface(id<MTLTexture> src, id<MTLCommandBuffer> cb) {
     if (!k_bloom_curve) return src;
     auto env = [](const char *n, float d) { return getenv(n) ? (float)atof(getenv(n)) : d; };
     static const float p[4] = {env("GPU_BLOOM_T", 0.0f), env("GPU_BLOOM_GAIN", 0.6f), env("GPU_BLOOM_LIFT", 0.0f), 0};
-    MTLTextureDescriptor *d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:src.pixelFormat width:src.width
-                                                                                height:src.height mipmapped:NO];
-    d.storageMode = MTLStorageModePrivate;
-    d.usage = MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite;
-    id<MTLTexture> out = [dev newTextureWithDescriptor:d];
+    id<MTLTexture> out = scratch_tex(3, src.pixelFormat, src.width, src.height);
     xstats.bloom_curves++;
     id<MTLComputeCommandEncoder> ce = [cb computeCommandEncoder];
     label(ce, "modern bloom");

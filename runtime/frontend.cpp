@@ -360,6 +360,7 @@ void frontend_init() {
     if (scale_mode == 0 && g_settings.scale) frontend_set_scale_mode(g_settings.scale);
     if (g_settings.tex_filter && !getenv("GPU_TEX_FILTER")) gpu::set_texture_filter(g_settings.tex_filter);
     if (!getenv("GPU_HD_TEXTURES")) gpu::set_hd_textures(g_settings.hd_textures);
+    gpu::set_hd_cache_mb(g_settings.hd_cache_mb);
     audio::set_volume(g_settings.volume / 100.0f);
     menu::init(window, renderer);
     touch::init(window, renderer);

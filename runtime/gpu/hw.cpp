@@ -2,7 +2,13 @@
 // (metal.mm, Apple) and Vulkan (vulkan.cpp, RECOMP_VULKAN) register themselves by defining metal_backend() and
 // vulkan_backend(); the weak definitions below stand in for the ones not built. Without a backend the software
 // renderer draws everything.
+#include <algorithm>
 #include <cstring>
+#ifdef __APPLE__
+#include <sys/sysctl.h>
+#else
+#include <unistd.h>
+#endif
 
 #include "gpu/pica.h"
 
@@ -93,6 +99,25 @@ const char *texture_filter_name(int mode) { return g_hw ? g_hw->texture_filter_n
 void set_hd_textures(bool on) {
     if (g_hw && g_hw->set_hd_textures) g_hw->set_hd_textures(on);
     else pending_hd = on ? 1 : 0;
+}
+std::atomic<long long> g_hd_cache_budget{-1};
+int hd_cache_auto_mb() {
+    static const int mb = [] {
+        long long ram = 0;
+#ifdef __APPLE__
+        size_t n = sizeof ram;
+        if (sysctlbyname("hw.memsize", &ram, &n, nullptr, 0) != 0) ram = 0;
+#else
+        ram = (long long)sysconf(_SC_PHYS_PAGES) * sysconf(_SC_PAGESIZE);
+#endif
+        return (int)std::min<long long>(ram / 8 >> 20, 4096);
+    }();
+    return mb;
+}
+void set_hd_cache_mb(int mb) {
+    static const char *env = getenv("GPU_HD_CACHE_MB");
+    if (env) mb = atoi(env);
+    g_hd_cache_budget = mb < 0 ? 0 : (long long)(mb ? mb : hd_cache_auto_mb()) << 20;
 }
 void set_clear_after_top_transfer(bool on) {
     clear_after_top = on;

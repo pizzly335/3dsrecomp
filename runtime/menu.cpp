@@ -306,6 +306,16 @@ std::vector<Row> rows(Page p) {
                              s.hd_textures = !s.hd_textures;
                              gpu::set_hd_textures(s.hd_textures);
                          }});
+        if (std::filesystem::exists(g_game.dir + "/hdtextures") && getenv("GPU_HD_CACHE_MB") == nullptr) {
+            auto gb = [](int mb) { return mb % 1024 ? std::to_string(mb) + " MB" : std::to_string(mb / 1024) + " GB"; };
+            r.push_back({"HD texture memory",
+                         s.hd_cache_mb < 0 ? "None" : s.hd_cache_mb ? gb(s.hd_cache_mb) : "Auto (" + gb(gpu::hd_cache_auto_mb()) + ")",
+                         "Keeps HD textures seen before in memory, so units come back in later battles without loading again.",
+                         [&s](int d) {
+                             cycle(s.hd_cache_mb, {0, -1, 1024, 2048, 4096, 8192}, d);
+                             gpu::set_hd_cache_mb(s.hd_cache_mb);
+                         }});
+        }
         if (gpu::texture_filter_count() > 1)
             r.push_back({"Upscale textures", gpu::texture_filter_name(s.tex_filter),
                          "Sharpens the game's small textures: Sharp for crisp cartoon edges, Smooth for softer art.",
