@@ -3,6 +3,7 @@
 #include <array>
 #include <vector>
 
+#include "../savestate.h"
 #include "dsp_shared.h"
 
 namespace audio::hle {
@@ -66,6 +67,8 @@ public:
     SourceStatus tick(SourceConfig &cfg, const s16 coeffs[16], bool status_unread);
     void mix_into(QuadFrame &dst, int mix);
     const StereoFrame &output() const { return frame; }
+    void save(savestate::Writer &w) const;  // (savestates: dsp_core.cpp)
+    void load(savestate::Reader &r);
 
 private:
     struct Buffer {
@@ -124,6 +127,8 @@ public:
     void tick(DspConfig &cfg, const IntermediateMix (&read)[2], IntermediateMix (&write)[2],
               const std::array<QuadFrame, 3> &input);
     const StereoFrame &output() const { return frame; }
+    void save(savestate::Writer &w) const;
+    void load(savestate::Reader &r);
 
 private:
     struct Delay {

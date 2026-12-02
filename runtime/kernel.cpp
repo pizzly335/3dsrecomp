@@ -11,6 +11,7 @@
 
 #include "loader.h"
 #include "platform.h"
+#include "savestate.h"
 #include "service.h"
 
 namespace kernel {
@@ -210,10 +211,12 @@ static bool det_run_next(u64 limit, Lock &lk) {
 }
 
 // ---------------------------------------------------------------- scheduling
+static std::atomic<bool> hold_on;  // (savestates: state_hold)
+
 static Thread *best_ready() {
     Thread *best = nullptr;
     for (auto &t : threads) {
-        if (t->status != TStatus::Ready) continue;
+        if (t->status != TStatus::Ready || (t->held && hold_on)) continue;
         if (!best || t->priority < best->priority ||
             (t->priority == best->priority && t->ready_seq < best->ready_seq))
             best = t.get();
@@ -259,7 +262,11 @@ static void switch_from(Thread *cur, Lock &lk) {
         if (next != cur) next->cv.notify_one();
     }
     if (next == cur) return;
-    cur->cv.wait(lk, [&] { return running == cur; });
+    cur->cv.wait(lk, [&] { return running == cur || cur->doomed; });
+    if (cur->doomed) {  // (a savestate was loaded: this thread's place went to a new one)
+        lk.unlock();
+        pthread_exit(nullptr);
+    }
 }
 
 void resume_thread(Thread *t) {
@@ -267,6 +274,7 @@ void resume_thread(Thread *t) {
     for (auto &o : t->wait_objs) o->remove_waiter(t);
     t->wait_objs.clear();
     t->wait_gen++;
+    t->deadline = 0;
     make_ready(t);
 }
 
@@ -327,15 +335,37 @@ static void yield_current(Lock &lk) {
     switch_from(cur, lk);
 }
 
+// (lock held) the waiting thread t (its status set) wakes at deadline if it still waits then: a sleep ends, a wait
+// times out (RES_TIMEOUT). Kept in the thread too, so a savestate can arm it again.
+static void arm_wait_timeout(Thread *t, u64 deadline) {
+    t->deadline = deadline;
+    const u64 gen = t->wait_gen;
+    const TStatus st = t->status;
+    add_timeout(deadline, [t, gen, st] {
+        if (t->wait_gen != gen || t->status != st) return;
+        t->deadline = 0;
+        if (st != TStatus::WaitSleep) {
+            t->wait_result = RES_TIMEOUT;
+            t->wait_index = -1;
+        }
+        resume_thread(t);
+    });
+}
+
 void sleep_current(u64 ns, Lock &lk) {
     Thread *t = current_thread();
     if (schedlog(t)) LOG("[sched] thread %u sleeps %llu us (lr %08x)\n", t->id, (unsigned long long)(ns / 1000), t->cpu.r[14]);
     t->status = TStatus::WaitSleep;
-    u64 gen = t->wait_gen;
-    add_timeout(now_ns() + ns, [t, gen] {
-        if (t->wait_gen == gen && t->status == TStatus::WaitSleep) resume_thread(t);
-    });
+    arm_wait_timeout(t, now_ns() + ns);
     block_current(lk);
+}
+
+void sleep_after_reply(u64 ns, Lock &lk) {
+    Thread *t = current_thread();
+    const Park p = t->park;
+    t->park = rt_host_call_depth() ? Park::None : Park::Svc;  // (the reply is written: only the SVC's return is left)
+    sleep_current(ns, lk);
+    t->park = p;
 }
 
 // ---------------------------------------------------------------- wait objects
@@ -394,14 +424,18 @@ u32 Mutex::release(Thread *t) {
     return RES_OK;
 }
 
-static void timer_schedule(std::shared_ptr<Timer> tm, s64 delay) {
+static void timer_arm(std::shared_ptr<Timer> tm, u64 at) {
     u64 gen = tm->generation;
-    add_timeout(now_ns() + (u64)std::max<s64>(delay, 0), [tm, gen] {
+    tm->next_fire = at;
+    add_timeout(at, [tm, gen] {
         if (tm->generation != gen) return;
+        tm->next_fire = 0;
         tm->fire();
-        if (tm->interval > 0) timer_schedule(tm, tm->interval);
+        if (tm->interval > 0) timer_arm(tm, now_ns() + (u64)tm->interval);
     });
 }
+
+static void timer_schedule(std::shared_ptr<Timer> tm, s64 delay) { timer_arm(tm, now_ns() + (u64)std::max<s64>(delay, 0)); }
 
 void Timer::fire() {
     signaled = true;
@@ -420,6 +454,7 @@ static u32 alloc_tls() {
 }
 
 static void thread_exit_locked(Thread *t, Lock &lk);
+static void start_host_thread(Thread *t);
 
 static void *thread_main(void *arg) {
     Thread *t = (Thread *)arg;
@@ -427,14 +462,45 @@ static void *thread_main(void *arg) {
     char name[16];
     snprintf(name, sizeof name, "guest-%08x", t->entry);
     platform::set_thread_name(name);
+    int redo = -1;
     {
         Lock lk(kmutex);
-        t->cv.wait(lk, [&] { return running == t; });
+        t->cv.wait(lk, [&] { return running == t || t->doomed; });
+        if (t->doomed) {
+            lk.unlock();
+            pthread_exit(nullptr);
+        }
+        // a thread a savestate put back: the end of the SVC it waited in (its results), as when the wait ended
+        CPU *c = &t->cpu;
+        switch (t->park) {
+        case Park::WaitSync: c->r[0] = t->wait_result; break;
+        case Park::WaitSyncN:
+            c->r[0] = t->wait_result;
+            c->r[1] = (u32)t->wait_index;
+            break;
+        case Park::Arb: c->r[0] = t->wait_result == RES_TIMEOUT ? RES_TIMEOUT : RES_OK; break;
+        case Park::ArbSignal: c->r[0] = RES_OK; break;
+        default: break;
+        }
+        if (t->park == Park::Redo) redo = (int)t->redo_svc;
+        t->park = Park::None;
     }
+    if (redo >= 0) rt_svc(&t->cpu, (u32)redo);  // (held as it entered that SVC: it makes it now)
     run_guest(&t->cpu);
     Lock lk(kmutex);
     thread_exit_locked(t, lk);
     return nullptr;
+}
+
+// the host thread that runs a guest thread (from its CPU struct, once it is chosen to run)
+static void start_host_thread(Thread *t) {
+    pthread_attr_t attr;
+    pthread_attr_init(&attr);
+    pthread_attr_setstacksize(&attr, 64 << 20);
+    pthread_t pt;
+    if (pthread_create(&pt, &attr, thread_main, t)) FATAL("pthread_create failed\n");
+    t->host_id = platform::thread_handle(pt);
+    pthread_detach(pt);
 }
 
 std::shared_ptr<Thread> create_thread(u32 entry, u32 arg, u32 stack_top, s32 prio, bool start) {
@@ -451,13 +517,7 @@ std::shared_ptr<Thread> create_thread(u32 entry, u32 arg, u32 stack_top, s32 pri
     t->cpu.fpscr = 0x03C00000;  // RunFast: default NaN, flush to zero (what the SDK sets)
     t->cpu.thread = t.get();
     threads.push_back(t);
-    pthread_attr_t attr;
-    pthread_attr_init(&attr);
-    pthread_attr_setstacksize(&attr, 64 << 20);
-    pthread_t pt;
-    if (pthread_create(&pt, &attr, thread_main, t.get())) FATAL("pthread_create failed\n");
-    t->host_id = platform::thread_handle(pt);
-    pthread_detach(pt);
+    start_host_thread(t.get());
     if (schedlog_thread() >= 0) LOG("[sched] thread %u made: entry %08x, priority %d\n", t->id, entry, prio);
     if (start) make_ready(t.get());
     return t;
@@ -584,16 +644,9 @@ static void wait_on(Thread *t, std::vector<std::shared_ptr<WaitObject>> objs, bo
     t->status = TStatus::WaitSync;
     t->wait_result = RES_TIMEOUT;
     t->wait_index = -1;
+    if (t->park != Park::None) t->park = out_index ? Park::WaitSyncN : Park::WaitSync;
     for (auto &o : t->wait_objs) o->add_waiter(t);
-    if (timeout >= 0) {
-        u64 gen = t->wait_gen;
-        add_timeout(now_ns() + (u64)timeout, [t, gen] {
-            if (t->wait_gen != gen || t->status != TStatus::WaitSync) return;
-            t->wait_result = RES_TIMEOUT;
-            t->wait_index = -1;
-            resume_thread(t);
-        });
-    }
+    if (timeout >= 0) arm_wait_timeout(t, now_ns() + (u64)timeout);
     block_current(lk);
     c->r[0] = t->wait_result;
     if (out_index) c->r[1] = (u32)t->wait_index;
@@ -692,6 +745,7 @@ static u32 svc_arbitrate(CPU *c, Lock &lk) {
             ws[i]->wait_result = RES_OK;
             resume_thread(ws[i]);
         }
+        if (t->park != Park::None) t->park = Park::ArbSignal;  // (its result is set after this)
         reschedule(lk);
         return RES_OK;
     }
@@ -708,14 +762,10 @@ static u32 svc_arbitrate(CPU *c, Lock &lk) {
         t->arb = arb.get();
         t->arb_addr = addr;
         t->wait_result = RES_OK;
+        if (t->park != Park::None) t->park = Park::Arb;
         if (type >= 3 && ns >= 0) {
-            u64 gen = t->wait_gen;
             t->wait_result = RES_TIMEOUT;
-            add_timeout(now_ns() + (u64)ns, [t, gen] {
-                if (t->wait_gen != gen || t->status != TStatus::WaitArb) return;
-                t->wait_result = RES_TIMEOUT;
-                resume_thread(t);
-            });
+            arm_wait_timeout(t, now_ns() + (u64)ns);
         }
         block_current(lk);
         return t->wait_result == RES_TIMEOUT ? RES_TIMEOUT : RES_OK;
@@ -853,7 +903,7 @@ static void svc_locked(CPU *c, u32 imm, Lock &lk) {
     }
     case 0x1C: {  // CancelTimer
         auto tm = get<Timer>(c->r[0]);
-        if (tm) tm->generation++;
+        if (tm) tm->generation++, tm->next_fire = 0;
         c->r[0] = tm ? RES_OK : RES_INVALID_HANDLE;
         break;
     }
@@ -963,10 +1013,7 @@ static void svc_locked(CPU *c, u32 imm, Lock &lk) {
             if (n == 0 && ns != 0) {
                 // waits for nothing: just sleep
                 t->status = TStatus::WaitSleep;
-                u64 gen = t->wait_gen;
-                add_timeout(now_ns() + (u64)std::max<s64>(ns, 0), [t, gen] {
-                    if (t->wait_gen == gen && t->status == TStatus::WaitSleep) resume_thread(t);
-                });
+                arm_wait_timeout(t, now_ns() + (u64)std::max<s64>(ns, 0));
                 block_current(lk);
             }
             break;
@@ -1112,7 +1159,7 @@ static void svc_locked(CPU *c, u32 imm, Lock &lk) {
 
 void svc_dispatch(CPU *c, u32 imm) {
     static const int svclog = getenv("RECOMP_SVCLOG") ? atoi(getenv("RECOMP_SVCLOG")) : -1;
-    if (imm == 0x28 && !rt_preempt_flag && svclog < 0) {
+    if (imm == 0x28 && !rt_preempt_flag && svclog < 0 && !hold_on.load(std::memory_order_relaxed)) {
         // GetSystemTick without the kernel lock (the clock has its own; deferred work, which every other SVC runs,
         // raises rt_preempt_flag and takes the slow path). Games poll it in loops (Star Fox 64 3D's fiber scheduler
         // while its fibers wait: ~80000 calls a second): a thread asking more than a million times a second is only
@@ -1140,7 +1187,21 @@ void svc_dispatch(CPU *c, u32 imm) {
     if (svclog >= 0 && (svclog == 0 || current_thread()->id == (u32)svclog))
         LOG("[svc %u] %02x lr=%08x r0=%08x r1=%08x r2=%08x r3=%08x\n", current_thread()->id, imm, c->r[14], c->r[0],
             c->r[1], c->r[2], c->r[3]);
+    // (savestates) while it waits in here the thread can be restarted after the SVC, unless guest code runs for a
+    // host hook: the hook's host frames would be lost
+    Thread *t = current_thread();
+    t->park = rt_host_call_depth() ? Park::None : Park::Svc;
+    while (hold_on && t->park == Park::Svc) {  // (a savestate waits for guest code to stop: here, before the SVC)
+        t->park = Park::Redo;
+        t->redo_svc = imm;
+        t->held = true;
+        make_ready(t);
+        switch_from(t, lk);
+        t->held = false;
+        t->park = Park::Svc;
+    }
     svc_locked(c, imm, lk);
+    t->park = Park::None;
 }
 
 // The guest functions (f_<address>) on a thread's host stack, innermost first: a thread that spins without SVCs
@@ -1209,6 +1270,449 @@ void start(const BootInfo &bi) {
     schedule_async();
 }
 
+// ---------------------------------------------------------------- savestates (savestate.h)
+// Objects are numbered in the order they are first referenced (1, 2, ...; 0: none). While a state is written the
+// numbers are kept here; while one is read, the objects made for them.
+static std::map<const Object *, u32> st_ids;
+static std::vector<ObjPtr> st_list;  // (saving: by number - 1; loading: the objects made, by number - 1)
+static std::vector<std::shared_ptr<Thread>> graveyard;  // threads replaced by a load (their host threads end)
+
+void relocate_shared_font(u32 addr);  // (misc.cpp: the one SharedMem::on_move there is)
+
+bool state_quiet(std::string *why) {
+    if (running) {
+        if (why) *why = "guest code is running";
+        return false;
+    }
+    if (!deferred_work.empty()) {
+        if (why) *why = "deferred work is pending";
+        return false;
+    }
+    for (auto &t : threads) {
+        if (t->status == TStatus::Dead) continue;
+        if (t->park == Park::None) {
+            if (why) *why = "thread " + std::to_string(t->id) + " waits where it cannot be restarted";
+            return false;
+        }
+        if ((t->status == TStatus::Ready && !t->held) || t->status == TStatus::Running) {
+            if (why) *why = "thread " + std::to_string(t->id) + " is ready to run";
+            return false;
+        }
+    }
+    return true;
+}
+
+void state_hold(bool on) {
+    hold_on = on;
+    if (on) {
+        rt_preempt_flag = 1;  // (threads that loop without SVCs stop at a loop head: rt_preempt)
+        return;
+    }
+    for (auto &t : threads) t->held = false;
+    schedule_async();
+}
+
+void state_memory(std::vector<std::pair<u32, u32>> &out) {
+    out.push_back({g_game.text_addr, g_game.data_addr + g_game.data_size + g_game.bss_size - g_game.text_addr});
+    for (auto &[base, r] : regions) out.push_back({base, r.size});
+    // the linear heap's allocated parts (HLE allocations there have no region)
+    u32 a = mem::LINEAR_BASE;
+    for (auto &[fb, fs] : linear_free) {
+        if (fb > a) out.push_back({a, fb - a});
+        a = fb + fs;
+    }
+    if (a < mem::LINEAR_BASE + mem::LINEAR_SIZE) out.push_back({a, mem::LINEAR_BASE + mem::LINEAR_SIZE - a});
+    out.push_back({mem::VRAM_BASE, mem::VRAM_SIZE});
+    out.push_back({mem::DSP_BASE, mem::DSP_SIZE});
+    out.push_back({mem::CONFIG_MEM, mem::TLS_BASE + 32 * mem::TLS_SLOT - mem::CONFIG_MEM});  // (+ the shared page)
+}
+
+void state_begin_save() {
+    st_ids.clear();
+    st_list.clear();
+}
+
+void state_end() {
+    st_ids.clear();
+    st_list.clear();
+}
+
+}  // namespace kernel
+
+void savestate::Writer::obj(const kernel::Object *o) {
+    using namespace kernel;
+    if (!o) {
+        pod((u32)0);
+        return;
+    }
+    auto it = st_ids.find(o);
+    if (it == st_ids.end()) {
+        st_list.push_back(const_cast<Object *>(o)->shared_from_this());
+        it = st_ids.emplace(o, (u32)st_list.size()).first;
+    }
+    pod(it->second);
+}
+
+std::shared_ptr<kernel::Object> savestate::Reader::obj() {
+    using namespace kernel;
+    const u32 id = get<u32>();
+    if (!id) return nullptr;
+    if (id > st_list.size() || !st_list[id - 1]) {
+        fail();
+        return nullptr;
+    }
+    return st_list[id - 1];
+}
+
+namespace kernel {
+
+static void put_cpu(savestate::Writer &w, const CPU &c) {
+    for (u32 v : c.r) w.pod(v);
+    for (u32 v : {c.nf, c.zf, c.cf, c.vf, c.qf, c.ge, c.fpscr, c.pc, c.tls}) w.pod(v);
+    for (float v : c.s) w.pod(v);
+}
+
+static void get_cpu(savestate::Reader &r, CPU &c) {
+    for (u32 &v : c.r) r.pod(v);
+    for (u32 *v : {&c.nf, &c.zf, &c.cf, &c.vf, &c.qf, &c.ge, &c.fpscr, &c.pc, &c.tls}) r.pod(*v);
+    for (float &v : c.s) r.pod(v);
+}
+
+// an object's fields (each object's own record: fields added later go at its end, and older states lack them)
+static bool put_object(savestate::Writer &w, Object *o) {
+    w.str(o->name);
+    if (auto wo = dynamic_cast<WaitObject *>(o)) {
+        w.pod((u32)wo->waiters.size());
+        for (Thread *t : wo->waiters) w.obj(t);
+    }
+    switch (o->type()) {
+    case Type::Event: {
+        auto e = (Event *)o;
+        w.pod((u32)e->reset);
+        w.pod((u8)e->signaled);
+        break;
+    }
+    case Type::Mutex: {
+        auto m = (Mutex *)o;
+        w.obj(m->owner);
+        w.pod(m->lock_count);
+        break;
+    }
+    case Type::Semaphore: {
+        auto s = (Semaphore *)o;
+        w.pod(s->count);
+        w.pod(s->max);
+        break;
+    }
+    case Type::Timer: {
+        auto t = (Timer *)o;
+        w.pod((u32)t->reset);
+        w.pod((u8)t->signaled);
+        w.pod(t->initial);
+        w.pod(t->interval);
+        w.pod(t->generation);
+        w.pod(t->next_fire);
+        break;
+    }
+    case Type::Thread: {
+        auto t = (Thread *)o;
+        w.pod(t->id);
+        w.pod(t->priority);
+        w.pod((u32)t->status);
+        put_cpu(w, t->cpu);
+        w.pod(t->tls);
+        w.pod(t->entry);
+        w.pod(t->ready_seq);
+        w.pod((u32)t->wait_objs.size());
+        for (auto &wo : t->wait_objs) w.obj(wo);
+        w.pod((u8)t->wait_all);
+        w.pod(t->wait_result);
+        w.pod(t->wait_index);
+        w.pod(t->wait_gen);
+        w.pod(t->arb_addr);
+        w.obj(t->arb);
+        w.pod((u8)t->park);
+        w.pod(t->deadline);
+        w.pod(t->redo_svc);
+        break;
+    }
+    case Type::SharedMem: {
+        auto s = (SharedMem *)o;
+        w.pod(s->backing);
+        w.pod(s->size);
+        w.pod(s->my_perm);
+        w.pod(s->other_perm);
+        u8 mv = 0;
+        if (s->on_move == relocate_shared_font) mv = 1;
+        else if (s->on_move) return false;  // (a callback this code does not know)
+        w.pod(mv);
+        break;
+    }
+    case Type::Session: w.svc(((Session *)o)->service); break;
+    case Type::Arbiter:
+    case Type::Process:
+    case Type::ResLimit: break;
+    default: return false;
+    }
+    return true;
+}
+
+bool state_save_objects(savestate::Writer &w) {
+    // (writing one may reference more: the list grows as it goes)
+    std::vector<std::pair<u8, std::vector<u8>>> recs;
+    for (size_t i = 0; i < st_list.size(); i++) {
+        savestate::Writer f;
+        if (!put_object(f, st_list[i].get())) {
+            LOG("[state] cannot save a kernel object of kind %d (%s)\n", (int)st_list[i]->type(), st_list[i]->name.c_str());
+            return false;
+        }
+        recs.push_back({(u8)st_list[i]->type(), std::move(f.buf)});
+    }
+    w.pod((u32)recs.size());
+    for (auto &[ty, b] : recs) {
+        w.pod(ty);
+        w.blob(b);
+    }
+    return true;
+}
+
+static std::vector<std::vector<u8>> st_recs;  // (loading) each object's record, read by state_load_fields
+
+bool state_load_shells(savestate::Reader &r) {
+    st_list.clear();
+    st_recs.clear();
+    const u32 n = r.get<u32>();
+    for (u32 i = 0; i < n && r.ok(); i++) {
+        const Type ty = (Type)r.get<u8>();
+        st_recs.push_back(r.blob());
+        ObjPtr o;
+        switch (ty) {
+        case Type::Event: o = std::make_shared<Event>(); break;
+        case Type::Mutex: o = std::make_shared<Mutex>(); break;
+        case Type::Semaphore: o = std::make_shared<Semaphore>(); break;
+        case Type::Timer: o = std::make_shared<Timer>(); break;
+        case Type::Thread: o = std::make_shared<Thread>(); break;
+        case Type::Arbiter: o = std::make_shared<Arbiter>(); break;
+        case Type::SharedMem: o = std::make_shared<SharedMem>(); break;
+        case Type::Session: o = std::make_shared<Session>(); break;
+        case Type::Process: o = self_process; break;
+        case Type::ResLimit: o = self_reslimit; break;
+        default:
+            LOG("[state] unknown kernel object kind %d\n", (int)ty);
+            return false;
+        }
+        st_list.push_back(o);
+    }
+    return r.ok();
+}
+
+bool state_load_fields(savestate::Reader &) {
+    for (size_t i = 0; i < st_list.size(); i++) {
+        Object *o = st_list[i].get();
+        savestate::Reader r(st_recs[i]);
+        o->name = r.str();
+        if (auto wo = dynamic_cast<WaitObject *>(o)) {
+            wo->waiters.clear();
+            const u32 n = r.get<u32>();
+            for (u32 k = 0; k < n && r.ok(); k++)
+                if (auto t = r.obj_as<Thread>()) wo->waiters.push_back(t.get());
+        }
+        switch (o->type()) {
+        case Type::Event: {
+            auto e = (Event *)o;
+            e->reset = (ResetType)r.get<u32>();
+            e->signaled = r.get<u8>();
+            break;
+        }
+        case Type::Mutex: {
+            auto m = (Mutex *)o;
+            m->owner = r.obj_as<Thread>().get();
+            r.pod(m->lock_count);
+            break;
+        }
+        case Type::Semaphore: {
+            auto s = (Semaphore *)o;
+            r.pod(s->count);
+            r.pod(s->max);
+            break;
+        }
+        case Type::Timer: {
+            auto t = (Timer *)o;
+            t->reset = (ResetType)r.get<u32>();
+            t->signaled = r.get<u8>();
+            r.pod(t->initial);
+            r.pod(t->interval);
+            r.pod(t->generation);
+            r.pod(t->next_fire);
+            break;
+        }
+        case Type::Thread: {
+            auto t = (Thread *)o;
+            r.pod(t->id);
+            r.pod(t->priority);
+            t->status = (TStatus)r.get<u32>();
+            get_cpu(r, t->cpu);
+            t->cpu.thread = t;
+            r.pod(t->tls);
+            r.pod(t->entry);
+            r.pod(t->ready_seq);
+            t->wait_objs.clear();
+            const u32 n = r.get<u32>();
+            for (u32 k = 0; k < n && r.ok(); k++) {
+                auto wo = r.obj_as<WaitObject>();
+                if (!wo) return false;
+                t->wait_objs.push_back(wo);
+            }
+            t->wait_all = r.get<u8>();
+            r.pod(t->wait_result);
+            r.pod(t->wait_index);
+            r.pod(t->wait_gen);
+            r.pod(t->arb_addr);
+            t->arb = r.obj().get();
+            t->park = (Park)r.get<u8>();
+            r.pod(t->deadline);
+            r.pod(t->redo_svc);
+            break;
+        }
+        case Type::SharedMem: {
+            auto s = (SharedMem *)o;
+            r.pod(s->backing);
+            r.pod(s->size);
+            r.pod(s->my_perm);
+            r.pod(s->other_perm);
+            s->on_move = r.get<u8>() == 1 ? relocate_shared_font : nullptr;
+            break;
+        }
+        case Type::Session: {
+            auto s = (Session *)o;
+            s->service = r.svc();
+            if (!s->service) {
+                LOG("[state] a session without its service\n");
+                return false;
+            }
+            break;
+        }
+        default: break;
+        }
+        if (!r.ok()) {
+            LOG("[state] kernel object %zu (%s) is cut short\n", i + 1, o->name.c_str());
+            return false;
+        }
+    }
+    st_recs.clear();
+    return true;
+}
+
+void state_save_kernel(savestate::Writer &w) {
+    w.pod(now_ns());
+    w.pod(boot_ns);
+    w.pod(next_handle);
+    w.pod((u32)handles.size());
+    for (auto &[h, o] : handles) {
+        w.pod(h);
+        w.obj(o);
+    }
+    w.pod((u32)threads.size());
+    for (auto &t : threads) w.obj(t);
+    w.pod(ready_counter);
+    w.pod(next_thread_id);
+    w.pod((u32)tls_used.size());
+    for (u32 i : tls_used) w.pod(i);
+    w.pod(heap_size);
+    w.pod(linear_used);
+    w.pod((u32)regions.size());
+    for (auto &[b, rg] : regions) w.pod(rg);
+    w.pod((u32)linear_free.size());
+    for (auto &[b, s] : linear_free) {
+        w.pod(b);
+        w.pod(s);
+    }
+    w.obj(self_process);
+    w.obj(self_reslimit);
+}
+
+void state_stop_threads() {
+    for (auto &t : threads) {
+        if (t->status == TStatus::Dead) continue;
+        t->doomed = true;  // (it waits for the kernel lock, held here: it ends once it has it)
+        t->cv.notify_all();
+        graveyard.push_back(t);
+    }
+}
+
+bool state_load_kernel(savestate::Reader &r) {
+    const u64 now = r.get<u64>();
+    r.pod(boot_ns);
+    r.pod(next_handle);
+    handles.clear();
+    u32 n = r.get<u32>();
+    for (u32 i = 0; i < n && r.ok(); i++) {
+        const Handle h = r.get<Handle>();
+        handles[h] = r.obj();
+    }
+    threads.clear();
+    n = r.get<u32>();
+    for (u32 i = 0; i < n && r.ok(); i++) {
+        auto t = r.obj_as<Thread>();
+        if (!t) return false;
+        threads.push_back(t);
+    }
+    r.pod(ready_counter);
+    r.pod(next_thread_id);
+    tls_used.clear();
+    n = r.get<u32>();
+    for (u32 i = 0; i < n && r.ok(); i++) tls_used.insert(r.get<u32>());
+    r.pod(heap_size);
+    r.pod(linear_used);
+    regions.clear();
+    n = r.get<u32>();
+    for (u32 i = 0; i < n && r.ok(); i++) {
+        const Region rg = r.get<Region>();
+        regions[rg.base] = rg;
+    }
+    linear_free.clear();
+    n = r.get<u32>();
+    for (u32 i = 0; i < n && r.ok(); i++) {
+        const u32 b = r.get<u32>();
+        linear_free[b] = r.get<u32>();
+    }
+    r.obj();  // (the process and its resource limit: the shells were these already)
+    r.obj();
+    if (!r.ok()) return false;
+    // the guest clock goes on from the state's moment
+    if (deterministic()) {
+        vclock = now;
+        for (auto &p : det_periodic)  // (the host's periodic work goes on from the state's moment)
+            if (p.fn) p.next = now + p.period;
+    } else {
+        std::lock_guard<std::mutex> lk(clock_m);
+        clock_vbase = now;
+        clock_rbase = real_ns();
+    }
+    // timeouts: the old ones were for the replaced objects; the state's waits and timers arm theirs again
+    tq.q.clear();
+    deferred_work.clear();
+    running = nullptr;
+    for (auto &o : st_list) {
+        if (auto t = std::dynamic_pointer_cast<Thread>(o)) {
+            if (t->deadline && (t->status == TStatus::WaitSync || t->status == TStatus::WaitSleep ||
+                                t->status == TStatus::WaitArb))
+                arm_wait_timeout(t.get(), t->deadline);
+        } else if (auto tm = std::dynamic_pointer_cast<Timer>(o)) {
+            if (tm->next_fire) timer_arm(tm, tm->next_fire);
+        }
+    }
+    tq.cv.notify_one();
+    return true;
+}
+
+void state_load_finish() {
+    for (auto &t : threads)
+        if (t->status != TStatus::Dead) start_host_thread(t.get());
+    st_list.clear();
+    schedule_async();
+}
+
 }  // namespace kernel
 
 extern "C" void rt_svc(CPU *c, u32 imm) { kernel::svc_dispatch(c, imm); }
@@ -1230,7 +1734,19 @@ extern "C" void rt_preempt(CPU *) {
         return;
     }
     Lock lk(kmutex);
-    rt_preempt_flag = 0;
+    rt_preempt_flag = hold_on ? 1 : 0;  // (savestates: every loop comes here until the threads are held)
     flush_deferred();
+    Thread *t = current_thread();
+    if (hold_on && t && !rt_host_call_depth()) {
+        // a savestate waits for guest code to stop: a thread looping without SVCs stops at its loop's head, which
+        // it starts from again (its locals are in its CPU struct, c->pc is the head)
+        t->park = Park::Svc;
+        t->held = true;
+        make_ready(t);
+        switch_from(t, lk);
+        t->held = false;
+        t->park = Park::None;
+        return;
+    }
     reschedule(lk);
 }

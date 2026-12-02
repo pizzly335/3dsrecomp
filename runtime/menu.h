@@ -4,6 +4,8 @@
 #pragma once
 #include <SDL3/SDL.h>
 
+#include <string>
+
 namespace menu {
 void init(SDL_Window *window, SDL_Renderer *renderer);
 bool is_open();
@@ -13,6 +15,7 @@ bool handle_event(const SDL_Event &ev);  // true if the menu used the event (the
 void update();                           // once per host frame: gamepad stick navigation
 void draw();                             // after the game screens, before SDL_RenderPresent
 void set_fps(float fps);                 // the game's frame rate, for the counter
+void notify(const std::string &msg);     // a short message at the bottom of the window (open or not)
 }  // namespace menu
 
 // frontend.cpp: what the menu changes

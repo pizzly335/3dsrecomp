@@ -139,6 +139,141 @@ StereoFrame generate_frame(Dsp &d) {
 
 }  // namespace
 
+// ---- savestates: every field, by name (a host layout is never written)
+void Source::save(savestate::Writer &w) const {
+    w.pod((u8)st.enabled);
+    w.pod(st.sync_count);
+    w.pod(st.gain);
+    w.pod(st.gain_ramp_start);
+    w.pod(st.gain_ramp);
+    w.vec(st.queue);
+    w.pod(st.channels);
+    w.pod(st.format);
+    w.pod((u8)st.have_buffer);
+    w.pod(st.pos);
+    w.pod(st.cur_paddr);
+    w.pod(st.cur_length);
+    w.pod(st.cur_channels);
+    w.pod(st.cur_format);
+    w.pod((u8)st.cur_looping);
+    w.vec(st.decoded);
+    w.pod(st.adpcm_decoded);
+    w.pod((u8)st.buffer_update);
+    w.pod((u8)st.reported_update);
+    w.pod(st.last_buffer_id);
+    w.pod(st.current_buffer_id);
+    w.pod(st.adpcm_coeffs);
+    w.pod(st.adpcm);
+    w.pod(st.rate);
+    w.pod(st.interp);
+    w.pod(st.interp_state);
+    w.pod(st.filters);
+    w.pod(frame);
+}
+
+void Source::load(savestate::Reader &r) {
+    st = {};
+    st.enabled = r.get<u8>();
+    r.pod(st.sync_count);
+    r.pod(st.gain);
+    r.pod(st.gain_ramp_start);
+    r.pod(st.gain_ramp);
+    r.vec(st.queue);
+    r.pod(st.channels);
+    r.pod(st.format);
+    st.have_buffer = r.get<u8>();
+    r.pod(st.pos);
+    r.pod(st.cur_paddr);
+    r.pod(st.cur_length);
+    r.pod(st.cur_channels);
+    r.pod(st.cur_format);
+    st.cur_looping = r.get<u8>();
+    r.vec(st.decoded);
+    r.pod(st.adpcm_decoded);
+    st.buffer_update = r.get<u8>();
+    st.reported_update = r.get<u8>();
+    r.pod(st.last_buffer_id);
+    r.pod(st.current_buffer_id);
+    r.pod(st.adpcm_coeffs);
+    r.pod(st.adpcm);
+    r.pod(st.rate);
+    r.pod(st.interp);
+    r.pod(st.interp_state);
+    r.pod(st.filters);
+    r.pod(frame);
+}
+
+void Mixer::save(savestate::Writer &w) const {
+    w.pod(st.volume);
+    w.pod(st.aux_enable);
+    w.pod(st.mix);
+    for (const Delay &d : st.delay) {
+        w.pod((u8)d.enabled);
+        w.pod(d.g);
+        w.pod(d.a);
+        w.pod(d.b);
+        for (auto &l : d.line) w.vec(l);
+        w.pod(d.last);
+        w.pod((u64)d.pos);
+    }
+    w.pod(st.output_format);
+    w.pod(frame);
+}
+
+void Mixer::load(savestate::Reader &r) {
+    st = {};
+    r.pod(st.volume);
+    r.pod(st.aux_enable);
+    r.pod(st.mix);
+    for (Delay &d : st.delay) {
+        d.enabled = r.get<u8>();
+        r.pod(d.g);
+        r.pod(d.a);
+        r.pod(d.b);
+        for (auto &l : d.line) r.vec(l);
+        r.pod(d.last);
+        d.pos = (size_t)r.get<u64>();
+    }
+    r.pod(st.output_format);
+    r.pod(frame);
+}
+
+namespace {
+void state_save(savestate::Writer &w) {
+    Dsp &d = dsp();
+    std::lock_guard lk(d.lock);
+    w.pod((u8)d.power);
+    for (auto &p : d.pipes) w.vec(p);
+    for (auto &s : d.sources) s.save(w);
+    d.mixer.save(w);
+    w.vec(d.backup_ram);
+    for (auto &s : d.backup_sources) s.save(w);
+    d.backup_mixer.save(w);
+    w.pod(d.frames);
+    w.pod((u8)d.have_counter);
+    w.pod(d.last_counter);
+}
+
+void state_load(savestate::Reader &r) {
+    Dsp &d = dsp();
+    std::lock_guard lk(d.lock);
+    if (r.at_end()) {  // (a state without it: the DSP as at power-on)
+        d.power = Power::Off;
+        return;
+    }
+    d.power = (Power)r.get<u8>();
+    for (auto &p : d.pipes) r.vec(p);
+    for (auto &s : d.sources) s.load(r);
+    d.mixer.load(r);
+    r.vec(d.backup_ram);
+    for (auto &s : d.backup_sources) s.load(r);
+    d.backup_mixer.load(r);
+    r.pod(d.frames);
+    d.have_counter = r.get<u8>();
+    r.pod(d.last_counter);
+}
+}  // namespace
+
 }  // namespace audio::hle
 
 namespace audio {
@@ -216,6 +351,8 @@ u16 recv_data(u32 /*reg*/) {
     std::lock_guard lk(d.lock);
     return d.power == Power::On ? 0 : 1;
 }
+
+void register_state() { savestate::register_part("DSPA", hle::state_save, hle::state_load); }
 
 bool tick() {
     Dsp &d = dsp();

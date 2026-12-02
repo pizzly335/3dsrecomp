@@ -7,6 +7,7 @@
 // guest_cros[], see tools/recomp/cro.py) and relocated against it, since the recompiled code was generated for
 // those addresses. The game only ever sees code addresses through relocations, exports and the segment table, so
 // it calls the slot. The header and tables stay in the game's buffer; .data/.bss stay where the game put them.
+#include <algorithm>
 #include <cstring>
 #include <map>
 #include <string>
@@ -378,8 +379,36 @@ void sync_buffers() {
         if (addr != l.buf) memmove(gptr(l.buf), gptr(addr), l.size);
 }
 
+// (savestates) the modules' copies and their code slots, wherever they are
+void ro_memory(savestate::Ranges &out) {
+    for (auto &[addr, l] : g_mods) {
+        out.push_back({addr, l.size});
+        if (!l.code_base || l.code_base == addr) continue;
+        u32 size = l.size;  // (the whole slot: the module was copied there before it was fixed)
+        for (u32 i = 0; i < guest_cro_count; i++)
+            if (guest_cros[i].base == l.code_base) size = std::max(size, guest_cros[i].size);
+        out.push_back({l.code_base, size});
+    }
+}
+
 struct Ro : Service {
     using Service::Service;
+    void save_state(savestate::Writer &w) override {
+        w.pod(g_crs);
+        w.pod((u32)g_mods.size());
+        for (auto &[addr, l] : g_mods) {
+            w.pod(addr);
+            w.pod(l);
+        }
+    }
+    void load_state(savestate::Reader &r) override {
+        r.pod(g_crs);
+        g_mods.clear();
+        for (u32 n = r.get<u32>(); n-- && r.ok();) {
+            const u32 addr = r.get<u32>();
+            g_mods[addr] = r.get<Loaded>();
+        }
+    }
     void handle(IPC &ipc) override {
         switch (ipc.cmd()) {
         case 0x0001: {  // Initialize(crs buffer, size, address, process)
@@ -494,6 +523,9 @@ struct Ro : Service {
 
 }  // namespace
 
-void register_ro() { register_service(std::make_shared<Ro>("ldr:ro")); }
+void register_ro() {
+    register_service(std::make_shared<Ro>("ldr:ro"));
+    savestate::register_memory(ro_memory);
+}
 
 }  // namespace kernel

@@ -195,6 +195,29 @@ struct Cecd : Service {
     std::shared_ptr<Event> state = make_event(ONESHOT, "cecd state");
     std::map<std::pair<u32, u32>, std::vector<u8>> files;  // (program id, path type) -> contents
     std::pair<u32, u32> cur{0, 0};                           // the file Open chose (one session in practice)
+    void save_state(savestate::Writer &w) override {
+        w.obj(info);
+        w.obj(state);
+        w.pod((u32)files.size());
+        for (auto &[k, v] : files) {
+            w.pod(k.first);
+            w.pod(k.second);
+            w.blob(v);
+        }
+        w.pod(cur.first);
+        w.pod(cur.second);
+    }
+    void load_state(savestate::Reader &r) override {
+        if (auto o = r.obj_as<Event>()) info = o;
+        if (auto o = r.obj_as<Event>()) state = o;
+        files.clear();
+        for (u32 n = r.get<u32>(); n-- && r.ok();) {
+            const u32 a = r.get<u32>(), b = r.get<u32>();
+            files[{a, b}] = r.blob();
+        }
+        r.pod(cur.first);
+        r.pod(cur.second);
+    }
     static constexpr u32 NOT_FOUND = 0xC8A11BFA;
     void reply_buffer(IPC &ipc, int pos, u32 size, u32 addr, u32 perm) {
         ipc.set(pos, (size << 4) | perm);
@@ -386,6 +409,10 @@ struct Boss : Service {
 struct Mic : Service {
     using Service::Service;
     std::shared_ptr<Event> buf_full = make_event(ONESHOT, "mic");
+    void save_state(savestate::Writer &w) override { w.obj(buf_full); }
+    void load_state(savestate::Reader &r) override {
+        if (auto o = r.obj_as<Event>()) buf_full = o;
+    }
     void handle(IPC &ipc) override {
         switch (ipc.cmd()) {
         case 0x0007:  // GetBufferFullEvent
@@ -552,6 +579,24 @@ void ir_poll(u32 buttons, s16 sx, s16 sy) {
 
 struct Ir : Service {
     using Service::Service;
+    void save_state(savestate::Writer &w) override {
+        w.obj(ir.conn);
+        w.obj(ir.recv);
+        w.obj(ir.send);
+        w.obj(ir.shm);
+        for (u32 v : {ir.packets, ir.ring_size, (u32)ir.connected, ir.period_ms, ir.begin, ir.end, ir.count}) w.pod(v);
+        w.pod(ir.next_poll);
+    }
+    void load_state(savestate::Reader &r) override {
+        if (auto o = r.obj_as<Event>()) ir.conn = o;
+        if (auto o = r.obj_as<Event>()) ir.recv = o;
+        if (auto o = r.obj_as<Event>()) ir.send = o;
+        ir.shm = r.obj_as<SharedMem>();
+        u32 connected = 0;
+        for (u32 *v : {&ir.packets, &ir.ring_size, &connected, &ir.period_ms, &ir.begin, &ir.end, &ir.count}) r.pod(*v);
+        ir.connected = connected;
+        r.pod(ir.next_poll);
+    }
     void handle(IPC &ipc) override {
         switch (ipc.cmd()) {
         case 0x0002:  // FinalizeIrNop
@@ -644,6 +689,16 @@ struct Uds : Service {
     std::shared_ptr<Event> status_event = make_event(ONESHOT, "uds connection status");
     u32 node[kNodeInfoWords] = {};  // this console's NodeInfo, as the game gave it
     bool initialized = false;
+    void save_state(savestate::Writer &w) override {
+        w.obj(status_event);
+        w.pod(node);
+        w.pod((u8)initialized);
+    }
+    void load_state(savestate::Reader &r) override {
+        if (auto o = r.obj_as<Event>()) status_event = o;
+        r.pod(node);
+        initialized = r.get<u8>();
+    }
     void handle(IPC &ipc) override {
         switch (ipc.cmd()) {
         case 0x0001:    // InitializeDeprecated(shared memory size, NodeInfo, shared memory)
@@ -682,7 +737,7 @@ struct Uds : Service {
             ipc.ok(1, 2);
             ipc.set(2, (size << 4) | 0xC);
             ipc.set(3, out);
-            sleep_current(kScanNs, *ipc.lk);
+            sleep_after_reply(kScanNs, *ipc.lk);
             break;
         }
         case 0x0012:  // Bind(id, receive limit, data channel, network node id): an event nothing signals
@@ -780,7 +835,7 @@ static std::vector<u8> lz11(const std::vector<u8> &d) {
 
 // Rebases the section pointers of the font at addr + 0x80 so that they point inside the block at addr, and marks
 // it resolved ("CFNU", as the system's copy is: the font library would otherwise add its address again).
-static void relocate_shared_font(u32 addr) {
+void relocate_shared_font(u32 addr) {
     u32 cfnt = addr + 0x80;
     if (memcmp(gptr(cfnt), "CFNT", 4) && memcmp(gptr(cfnt), "CFNU", 4)) return;
     memcpy(gptr(cfnt), "CFNU", 4);

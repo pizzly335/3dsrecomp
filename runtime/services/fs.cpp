@@ -344,7 +344,7 @@ static void log_romfs_read(u64 off) {
 // RECOMP_FS_DELAY=0 turns it off.
 static void fs_delay(IPC &ipc, u64 ns) {
     static const bool on = !getenv("RECOMP_FS_DELAY") || atoi(getenv("RECOMP_FS_DELAY")) != 0;
-    if (on) sleep_current(ns, *ipc.lk);
+    if (on) sleep_after_reply(ns, *ipc.lk);
 }
 static void romfs_read_delay(IPC &ipc, u32 len) { fs_delay(ipc, std::max<u64>((u64)len * 94 + 582778, 663124)); }
 // Formatting a save takes a while on a 3DS too (erasing the card's flash, or writing the SD card's save image): Star
@@ -402,7 +402,39 @@ struct FileSession : Service {
     bool romfs = false;
     u64 base = 0, size = 0;
     std::string path;
+    std::string host_path;  // what fd is open on, and how (a savestate opens it again)
+    int oflags = O_RDONLY;
     FileSession() : Service("fs file") {}
+    void open_host(const std::string &p, int flags) {
+        host_path = p;
+        oflags = flags;
+        fd = open(p.c_str(), flags, 0644);
+    }
+    const char *instance_kind() const override { return "fs.file"; }
+    void save_instance(savestate::Writer &w) override {
+        w.pod((u8)romfs);
+        w.pod(base);
+        w.pod(size);
+        w.str(path);
+        w.str(host_path);
+        w.pod((s32)(oflags & (O_RDONLY | O_WRONLY | O_RDWR | O_CREAT)));
+    }
+    static std::shared_ptr<Service> load_instance(savestate::Reader &r) {
+        auto f = std::make_shared<FileSession>();
+        f->romfs = r.get<u8>();
+        r.pod(f->base);
+        r.pod(f->size);
+        f->path = r.str();
+        const std::string hp = r.str();
+        const s32 flags = r.get<s32>();
+        if (!r.ok()) return nullptr;
+        if (f->romfs) open_romfs();
+        if (!hp.empty()) {
+            f->open_host(hp, flags);
+            if (f->fd < 0) LOG("[state] could not open %s again: the game will find it closed\n", hp.c_str());
+        }
+        return f;
+    }
     ~FileSession() override {
         if (fd >= 0 && !romfs) close(fd);
     }
@@ -498,6 +530,21 @@ struct DirSession : Service {
     std::vector<fsys::directory_entry> entries;
     size_t pos = 0;
     DirSession() : Service("fs dir") {}
+    const char *instance_kind() const override { return "fs.dir"; }
+    void save_instance(savestate::Writer &w) override {
+        w.pod((u32)entries.size());
+        for (auto &e : entries) w.str(e.path().string());
+        w.pod((u64)pos);
+    }
+    static std::shared_ptr<Service> load_instance(savestate::Reader &r) {
+        auto d = std::make_shared<DirSession>();
+        for (u32 n = r.get<u32>(); n-- && r.ok();) {
+            std::error_code ec;
+            d->entries.emplace_back(fsys::path(r.str()), ec);
+        }
+        d->pos = (size_t)r.get<u64>();
+        return r.ok() ? d : nullptr;
+    }
     void handle(IPC &ipc) override {
         switch (ipc.cmd()) {
         case 0x0801: {  // Read(count, mapped buffer)
@@ -591,6 +638,28 @@ static void create_mii_database(const std::string &dir) {
 // ---- fs:USER
 struct FsUser : Service {
     using Service::Service;
+    void save_state(savestate::Writer &w) override {
+        w.pod(next_archive);
+        w.pod((u32)archives.size());
+        for (auto &[h, a] : archives) {
+            w.pod(h);
+            w.pod(a.id);
+            w.str(a.host);
+            w.pod((u8)a.romfs);
+        }
+    }
+    void load_state(savestate::Reader &r) override {
+        r.pod(next_archive);
+        archives.clear();
+        for (u32 n = r.get<u32>(); n-- && r.ok();) {
+            const u64 h = r.get<u64>();
+            Archive a{};
+            r.pod(a.id);
+            a.host = r.str();
+            a.romfs = r.get<u8>();
+            archives[h] = a;
+        }
+    }
 
     u32 open_archive(u32 id, const LowPath &p, u64 *out) {
         Archive a{id, "", false};
@@ -642,7 +711,7 @@ struct FsUser : Service {
     u32 open_file(Archive *a, const LowPath &p, u32 flags, ObjPtr *out) {
         auto fs = std::make_shared<FileSession>();
         if (a->id == 0x2345678A) {
-            fs->fd = open(a->host.c_str(), O_RDONLY);
+            fs->open_host(a->host.c_str(), O_RDONLY);
             if (fs->fd < 0) return ERR_NOT_FOUND;
             VLOG("[fs] system archive file %s\n", a->host.c_str());
         } else if (a->romfs) {
@@ -658,7 +727,7 @@ struct FsUser : Service {
                 std::string name = nm;
                 if (!name.empty() && name[0] == '.') name = name.substr(1);
                 fs->romfs = false;
-                fs->fd = open((g_game.dir + "/exefs/" + name + ".bin").c_str(), O_RDONLY);
+                fs->open_host((g_game.dir + "/exefs/" + name + ".bin").c_str(), O_RDONLY);
                 VLOG("[fs] SelfNCCH ExeFS %s -> %s\n", nm, fs->fd >= 0 ? "ok" : "missing");
                 if (fs->fd < 0) return ERR_NOT_FOUND;
             } else if (p.data.size() >= 4 && p.word(0) != 0) {
@@ -671,7 +740,7 @@ struct FsUser : Service {
             int oflags = (flags & 2) ? O_RDWR : O_RDONLY;
             if (flags & 4) oflags |= O_CREAT;
             if (fsys::is_directory(path)) return fs_err(250, 7, 28);
-            fs->fd = open(path.c_str(), oflags, 0644);
+            fs->open_host(path.c_str(), oflags);
             if (fs->fd < 0) {
                 VLOG("[fs] open %s failed\n", path.c_str());
                 return fsys::exists(fsys::path(path).parent_path()) ? ERR_FILE_NOT_FOUND : ERR_PATH_NOT_FOUND;
@@ -914,6 +983,10 @@ struct FsUser : Service {
     }
 };
 
-void register_fs() { register_service(std::make_shared<FsUser>("fs:USER")); }
+void register_fs() {
+    register_service(std::make_shared<FsUser>("fs:USER"));
+    register_instance_kind("fs.file", FileSession::load_instance);
+    register_instance_kind("fs.dir", DirSession::load_instance);
+}
 
 }  // namespace kernel

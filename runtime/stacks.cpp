@@ -18,6 +18,7 @@
 #include "onescreen.h"
 #include "profile.h"
 #include "rt.h"
+#include "savestate.h"
 #include "settings.h"
 #include "text.h"
 
@@ -226,9 +227,50 @@ void counts(int out[kSlots]) {
 
 }  // namespace
 
+// (savestates) the extra items go with the pockets they belong to
+void state_save(savestate::Writer &w) {
+    std::lock_guard<std::mutex> g(m);
+    load_locked();
+    w.pod((u32)extra.size());
+    for (const auto &[who, items] : extra) {
+        w.str(who);
+        w.pod((u32)items.size());
+        for (const auto &[item, n] : items) {
+            w.pod(item);
+            w.pod((s32)n);
+        }
+    }
+    w.pod((u32)where.size());
+    for (const auto &[item, slot] : where) {
+        w.pod(item);
+        w.pod((s32)slot);
+    }
+}
+
+void state_load(savestate::Reader &r) {
+    std::lock_guard<std::mutex> g(m);
+    load_locked();
+    if (r.at_end()) return;  // (a state without stacks)
+    extra.clear();
+    where.clear();
+    for (u32 n = r.get<u32>(); n-- && r.ok();) {
+        auto &items = extra[r.str()];
+        for (u32 k = r.get<u32>(); k-- && r.ok();) {
+            const u32 item = r.get<u32>();
+            items[item] = r.get<s32>();
+        }
+    }
+    for (u32 n = r.get<u32>(); n-- && r.ok();) {
+        const u32 item = r.get<u32>();
+        where[item] = r.get<s32>();
+    }
+    dirty = true;  // (written next to the save the next time the game saves)
+}
+
 void init() {
     const profile::Stacks &s = profile::stacks();
     if (s.kinds.empty() || !s.on) return;
+    savestate::register_part("STAK", state_save, state_load);
     rt_add_dispatch_hook(s.on, tidy);
 }
 

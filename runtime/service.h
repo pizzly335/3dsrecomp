@@ -6,6 +6,7 @@
 #include <string>
 
 #include "kernel.h"
+#include "savestate.h"
 
 namespace kernel {
 
@@ -44,7 +45,16 @@ struct Service : std::enable_shared_from_this<Service> {
     virtual ~Service() = default;
     virtual void handle(IPC &ipc) = 0;
     void unimplemented(IPC &ipc, bool succeed = true);
+    // savestates (savestate.h; kernel lock held). A registered service's own state, by its name; services that
+    // share state (APT:U, APT:A, APT:S) each write it.
+    virtual void save_state(savestate::Writer &) {}
+    virtual void load_state(savestate::Reader &) {}
+    // An unregistered one (an open file's session): its kind and its own record, made again by the function
+    // register_instance_kind gave for that kind. null: it cannot be saved.
+    virtual const char *instance_kind() const { return nullptr; }
+    virtual void save_instance(savestate::Writer &) {}
 };
+void register_instance_kind(const char *kind, std::shared_ptr<Service> (*make)(savestate::Reader &));
 
 void register_service(std::shared_ptr<Service> s);
 std::shared_ptr<Service> find_service(const std::string &name);

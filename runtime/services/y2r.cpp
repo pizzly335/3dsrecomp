@@ -187,6 +187,14 @@ Transfer parse_transfer(IPC &ipc) {
 struct Y2r : Service {
     using Service::Service;
     std::shared_ptr<Event> done = make_event(ONESHOT, "y2r");
+    void save_state(savestate::Writer &w) override {
+        w.obj(done);
+        w.pod(st);
+    }
+    void load_state(savestate::Reader &r) override {
+        if (auto o = r.obj_as<Event>()) done = o;
+        r.pod(st);
+    }
     void get(IPC &ipc, u32 v) {
         ipc.ok(2);
         ipc.set(2, v);

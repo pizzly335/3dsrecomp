@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <cmath>
 #include <ctime>
+#include <filesystem>
 #include <functional>
 #include <map>
 #include <string>
@@ -19,6 +20,7 @@
 #include "loader.h"
 #include "platform.h"
 #include "profile.h"
+#include "savestate.h"
 #include "settings.h"
 #include "swkbd.h"
 #include "text.h"
@@ -64,7 +66,7 @@ struct Row {
     std::function<void()> activate;   // action rows
     bool header = false;              // section title, not selectable
 };
-enum Page { MAIN, SAVES, BACKUP, CLOCK, GRAPHICS, SPEED, CONFIRM };
+enum Page { MAIN, SAVES, BACKUP, STATES, STATE_SLOT, CLOCK, GRAPHICS, SPEED, CONFIRM };
 struct Level {
     Page page;
     int sel = 0;
@@ -76,6 +78,7 @@ std::vector<Level> stack;
 std::string confirm_text;
 std::function<void()> confirm_yes;
 SaveBackup picked;
+int picked_slot;
 std::string toast;
 Uint64 toast_until;
 int msaa_at_launch, aniso_at_launch;  // the values the GPU backend started with
@@ -188,6 +191,7 @@ std::vector<Row> rows(Page p) {
     case MAIN:
         r.push_back({"Resume", "", "", nullptr, [] { toggle(); }});
         r.push_back({"Saves", "", "", nullptr, [] { push(SAVES); }});
+        r.push_back({"Savestates", "", "", nullptr, [] { push(STATES); }});
         r.push_back({"Clock", clock_text("%d %b %Y %H:%M"), "", nullptr, [] { push(CLOCK); }});
         r.push_back({"Graphics", "", "", nullptr, [] { push(GRAPHICS); }});
         r.push_back({"Speed & audio", "", "", nullptr, [] { push(SPEED); }});
@@ -268,6 +272,49 @@ std::vector<Row> rows(Page p) {
                          });
                      }});
         break;
+    case STATES: {
+        r.push_back({"The whole game at this moment, apart from its own saves", "",
+                     "F5 saves to the slot last used, F8 loads it; F6 / F7 pick the slot.", nullptr, nullptr, true});
+        for (int i = 1; i <= savestate::kSlots; i++) {
+            const int slot = i % savestate::kSlots;  // (1-9, then 0)
+            const savestate::SlotInfo si = savestate::slot_info(slot);
+            const std::string name = "Slot " + std::to_string(slot) + (slot == savestate::last_slot() ? "  ·" : "");
+            r.push_back({name, si.exists ? when(si.when) : "Empty", "", nullptr, [slot] {
+                             picked_slot = slot;
+                             push(STATE_SLOT);
+                         }});
+        }
+        break;
+    }
+    case STATE_SLOT: {
+        const int slot = picked_slot;
+        const savestate::SlotInfo si = savestate::slot_info(slot);
+        r.push_back({"Slot " + std::to_string(slot), si.exists ? when(si.when) : "Empty", "", nullptr, nullptr, true});
+        r.push_back({"Save the game here", "", "", nullptr, [slot, si] {
+                         auto save = [slot] {
+                             savestate::request_save(slot);
+                             stack.pop_back();  // (back to the slots, where the new time shows)
+                         };
+                         if (si.exists) confirm("Replace the state in slot " + std::to_string(slot) + "?", save);
+                         else save();
+                     }});
+        if (si.exists) {
+            r.push_back({"Load this state", "", "Progress since it was saved is lost (the game's own saves stay).",
+                         nullptr, [slot] {
+                             savestate::request_load(slot);
+                             toggle();  // (back to the game, as it was then)
+                         }});
+            r.push_back({"Delete this state…", "", "", nullptr, [slot] {
+                             confirm("Delete the state in slot " + std::to_string(slot) + "?", [slot] {
+                                 std::error_code ec;
+                                 std::filesystem::remove(savestate::folder() + "/slot" + std::to_string(slot) + ".state", ec);
+                                 say(ec ? "Could not delete it" : "State deleted");
+                                 stack.pop_back();  // (the confirmation is already closed) leave the slot page
+                             });
+                         }});
+        }
+        break;
+    }
     case CLOCK: {
         const s64 o = s.clock_offset;
         r.push_back({"3DS clock", clock_text("%a %d %b %Y, %H:%M:%S"),
@@ -397,6 +444,8 @@ const char *title(Page p) {
     case MAIN: return "Paused";
     case SAVES: return "Saves";
     case BACKUP: return "Backup";
+    case STATES: return "Savestates";
+    case STATE_SLOT: return "Savestate";
     case CLOCK: return "Clock";
     case GRAPHICS: return "Graphics";
     case SPEED: return "Speed & audio";
@@ -728,6 +777,7 @@ void init(SDL_Window *w, SDL_Renderer *r) {
 }
 
 bool is_open() { return open_; }
+void notify(const std::string &msg) { say(msg); }
 
 namespace {
 
@@ -946,6 +996,14 @@ void draw() {
         put(t, 14 * l.k, 11 * l.k);
     }
     if (kb_open) kb_draw();
+    if (!open_ && SDL_GetTicks() < toast_until) {  // (savestates' messages while playing)
+        int ow, oh;
+        SDL_GetCurrentRenderOutputSize(ren, &ow, &oh);
+        const Text &tt = text(toast, 16 * l.k, white, true);
+        const float ty = oh - tt.h - 28 * l.k;
+        fill((ow - tt.w) / 2 - 14 * l.k, ty - 6 * l.k, tt.w + 28 * l.k, tt.h + 12 * l.k, {20, 22, 30, 215});
+        put(tt, (ow - tt.w) / 2, ty);
+    }
     // a reminder when the game's own keyboard comes up (profile "keyboard"): the Mac's keyboard types into it
     static Uint64 typing_since;
     if (!frontend_typing()) typing_since = 0;

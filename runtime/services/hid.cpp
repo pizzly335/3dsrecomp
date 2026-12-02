@@ -303,6 +303,23 @@ void hid_update(u32 buttons, s16 cx, s16 cy, bool touch, u16 tx, u16 ty, s16 sx,
 
 struct Hid : Service {
     using Service::Service;
+    void save_state(savestate::Writer &w) override {
+        w.obj(hid.shm);
+        for (auto *e : {&hid.ev_pad0, &hid.ev_pad1, &hid.ev_accel, &hid.ev_gyro, &hid.ev_debug}) w.obj(*e);
+        w.pod(hid.last_buttons);
+        w.pod(hid.accel_on);
+        w.pod(hid.gyro_on);
+        w.pod(hid.tick);
+    }
+    void load_state(savestate::Reader &r) override {
+        hid.shm = r.obj_as<SharedMem>();
+        for (auto *e : {&hid.ev_pad0, &hid.ev_pad1, &hid.ev_accel, &hid.ev_gyro, &hid.ev_debug})
+            if (auto o = r.obj_as<Event>()) *e = o;
+        r.pod(hid.last_buttons);
+        r.pod(hid.accel_on);
+        r.pod(hid.gyro_on);
+        r.pod(hid.tick);
+    }
     void handle(IPC &ipc) override {
         switch (ipc.cmd()) {
         case 0x000A:  // GetIPCHandles

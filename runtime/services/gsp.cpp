@@ -26,6 +26,7 @@ struct GspState {
     std::deque<std::array<u32, 8>> queue;
     u64 queued = 0, done = 0;        // commands queued and finished so far (deterministic mode waits on them)
     std::condition_variable done_cv;
+    u32 late_ppf = 0;  // texture copies' interrupts still to come (savestates arm them again)
 };
 GspState gsp;
 std::mutex fb_mutex;
@@ -105,6 +106,12 @@ void gsp_vblank() {
 bool gsp_gx_pending() {
     std::lock_guard<std::mutex> lk(gsp.qm);
     return !gsp.queue.empty();
+}
+
+// (savestates) every GX command queued so far has finished, its interrupts signalled
+bool gsp_gx_idle() {
+    std::lock_guard<std::mutex> lk(gsp.qm);
+    return gsp.queue.empty() && gsp.done == gsp.queued;
 }
 
 static u32 va2pa(u32 va) { return mem::vaddr_to_paddr(va); }
@@ -230,7 +237,11 @@ void gsp_process_gx() {
         if ((c[0] & 0xFF) == 0x04) {
             // Texture copies complete late: Super Mario 3D Land hangs after the title screen otherwise
             // (the same workaround as Citra's delay_texture_copy_completion).
-            add_timeout(now_ns() + 1000000, [] { signal_irq(PPF); });
+            gsp.late_ppf++;
+            add_timeout(now_ns() + 1000000, [] {
+                if (gsp.late_ppf) gsp.late_ppf--;
+                signal_irq(PPF);
+            });
             irqs.clear();
         }
         for (Irq i : irqs) signal_irq(i);
@@ -362,6 +373,33 @@ struct GspGpu : Service {
         default:
             unimplemented(ipc);
         }
+    }
+    void save_state(savestate::Writer &w) override {
+        w.obj(gsp.shm);
+        for (auto &e : gsp.irq_event) w.obj(e);
+        for (bool b : gsp.registered) w.pod((u8)b);
+        w.pod(gsp.rights_thread);
+        w.pod(gsp.next_thread);
+        std::lock_guard<std::mutex> lk(fb_mutex);
+        for (auto &f : gsp.fb) w.pod(f);
+        w.pod(gsp.late_ppf);
+    }
+    void load_state(savestate::Reader &r) override {
+        gsp.shm = r.obj_as<SharedMem>();
+        for (auto &e : gsp.irq_event) e = r.obj_as<Event>();
+        for (bool &b : gsp.registered) b = r.get<u8>();
+        r.pod(gsp.rights_thread);
+        r.pod(gsp.next_thread);
+        {
+            std::lock_guard<std::mutex> lk(fb_mutex);
+            for (auto &f : gsp.fb) r.pod(f);
+        }
+        r.pod(gsp.late_ppf);
+        for (u32 i = 0; i < gsp.late_ppf; i++)
+            add_timeout(now_ns() + 1000000, [] {
+                if (gsp.late_ppf) gsp.late_ppf--;
+                signal_irq(PPF);
+            });
     }
     void trigger(IPC &ipc) {
         u32 base = shm_base();

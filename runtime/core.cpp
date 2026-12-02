@@ -124,6 +124,9 @@ u32 hle_alloc(u32 size, u32 align) {
     memset(g_mem + a, 0, size);
     return a;
 }
+
+u32 hle_top() { return hle_next; }
+void set_hle_top(u32 top) { hle_next = top; }
 }  // namespace mem
 
 // ---------------------------------------------------------------- dispatch
@@ -285,7 +288,14 @@ void rt_add_dispatch_hook(u32 addr, void (*hook)(CPU *c)) {
     rt_dispatch_gen++;            // and so do the indirect calls and jumps that kept it in their caches
 }
 
+static thread_local int host_call_depth;
+int rt_host_call_depth() { return host_call_depth; }
+
 u32 rt_guest_call(CPU *c, u32 fn, u32 a0, u32 a1, u32 a2, u32 a3) {
+    struct Depth {
+        Depth() { host_call_depth++; }
+        ~Depth() { host_call_depth--; }
+    } depth;
     const CPU saved = *c;
     c->r[0] = a0, c->r[1] = a1, c->r[2] = a2, c->r[3] = a3;
     c->r[14] = CALL_RETURN;

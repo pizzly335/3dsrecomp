@@ -26,6 +26,17 @@ void dsp_tick() {
 
 struct Dsp : Service {
     using Service::Service;
+    // (the audio processing's own state is a part of its own: runtime/audio)
+    void save_state(savestate::Writer &w) override {
+        w.obj(dsp.semaphore);
+        for (auto &e : dsp.pipe_irq) w.obj(e);
+        for (auto &e : dsp.other_irq) w.obj(e);
+    }
+    void load_state(savestate::Reader &r) override {
+        if (auto o = r.obj_as<Event>()) dsp.semaphore = o;
+        for (auto &e : dsp.pipe_irq) e = r.obj_as<Event>();
+        for (auto &e : dsp.other_irq) e = r.obj_as<Event>();
+    }
     void handle(IPC &ipc) override {
         switch (ipc.cmd()) {
         case 0x0001:  // RecvData(reg)

@@ -64,6 +64,8 @@ u32 paddr_to_vaddr(u32 paddr);  // 0 if not mapped
 u8 *paddr_ptr(u32 paddr);
 u32 vaddr_to_paddr(u32 vaddr);
 u32 hle_alloc(u32 size, u32 align = 0x1000);
+u32 hle_top();  // (savestates) the end of the HLE allocations so far
+void set_hle_top(u32 top);
 }  // namespace mem
 
 // ---- dispatch
@@ -82,3 +84,4 @@ constexpr u32 EXIT_MAGIC = 0xFFFF0000u;
 // games/<title id>/dispatched.txt lists (tools/recomp/gen.py --dispatched).
 void rt_add_dispatch_hook(u32 addr, void (*hook)(CPU *c));
 u32 rt_guest_call(CPU *c, u32 fn, u32 a0 = 0, u32 a1 = 0, u32 a2 = 0, u32 a3 = 0);  // fn's r0
+int rt_host_call_depth();  // rt_guest_call calls the current thread is inside (savestates: 0 to restart it)

@@ -680,4 +680,46 @@ void flush() {
     hw_writeback_all();
 }
 
+// ---- savestates: the same state in memory, and guest memory that changed under the GPU as a whole
+void save_state_to(std::vector<u8> &out) {
+    ensure_init();
+    raster_flush();
+    hw_writeback_all();
+    const u32 hdr[2] = {STATE_MAGIC, STATE_VERSION};
+    out.insert(out.end(), (const u8 *)hdr, (const u8 *)(hdr + 2));
+    state_fields([&](void *p, size_t n) { out.insert(out.end(), (const u8 *)p, (const u8 *)p + n); });
+}
+
+bool load_state_from(const u8 *p, size_t n) {
+    ensure_init();
+    u32 hdr[2] = {};
+    if (n < sizeof hdr) return false;
+    memcpy(hdr, p, sizeof hdr);
+    if (hdr[0] != STATE_MAGIC || hdr[1] != STATE_VERSION) return false;
+    size_t at = sizeof hdr, need = 0;
+    state_fields([&](void *, size_t k) { need += k; });
+    if (n - at != need) return false;
+    raster_flush();
+    state_fields([&](void *d, size_t k) {
+        memcpy(d, p + at, k);
+        at += k;
+    });
+    g.vs.dirty = g.gs.dirty = true;
+    g.vs.prog = g.gs.prog = nullptr;
+    g.light_lut_dirty = ~0u;
+    g.fog_lut_dirty = g.pt_dirty = true;
+    g.regs_version++;
+    g.ds_version = 0;
+    return true;
+}
+
+void memory_replaced() {
+    ensure_init();
+    raster_flush();
+    hw_poll();
+    texcache_invalidate(0, 0xFFFFFFFFu);
+    hw_guest_written(mem::FCRAM_PADDR, mem::LINEAR_SIZE, true);  // (the guest copies are the ones now)
+    hw_guest_written(mem::VRAM_PADDR, mem::VRAM_SIZE, true);
+}
+
 }  // namespace gpu

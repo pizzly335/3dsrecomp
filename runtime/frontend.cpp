@@ -30,6 +30,7 @@
 #include "onescreen.h"
 #include "profile.h"
 #include "menu.h"
+#include "savestate.h"
 #include "services/services.h"
 #include "settings.h"
 #include "stacks.h"
@@ -337,6 +338,7 @@ void frontend_init() {
     // RECOMP_SPEED=<percent>: game speed for this run (tests: e.g. 400 plays intros four times faster)
     if (const char *s = getenv("RECOMP_SPEED")) g_settings.speed = std::clamp(atoi(s), 25, 2000);
     audio::init();
+    audio::register_state();
     if (gpu::scale()) scale_mode = gpu::scale_is_auto() ? 0 : gpu::scale();
     if (scale_mode == 0 && g_settings.scale) frontend_set_scale_mode(g_settings.scale);
     if (g_settings.tex_filter && !getenv("GPU_TEX_FILTER")) gpu::set_texture_filter(g_settings.tex_filter);
@@ -405,6 +407,7 @@ extern char **g_argv;
 extern std::string g_start_game;  // main.cpp: (multi-game app) the game playing
 // starts the app again (an iOS app cannot: it closes, saying so, and the player opens it again)
 [[noreturn]] static void relaunch(const char *ios_message) {
+    savestate::finish_writes();
     store_geometry(window);
     store_geometry(window2);
     settings_save();
@@ -427,6 +430,7 @@ void frontend_choose_game() {
     relaunch("Open the app again to choose another game.");
 }
 void frontend_quit() {
+    savestate::finish_writes();
     store_geometry(window);
     store_geometry(window2);
     settings_save();
@@ -1851,6 +1855,26 @@ void frontend_run() {
                 g_settings.scale = scale_mode > 0 ? scale_mode : 0;
                 settings_save();
             }
+            // savestates: F5 saves to the current slot, F8 loads it, F6 / F7 pick the slot (savestate.h)
+            if (ev.type == SDL_EVENT_KEY_DOWN && !ev.key.repeat && !menu::is_open()) {
+                const SDL_Scancode sc = ev.key.scancode;
+                const int slot = savestate::last_slot();
+                if (sc == SDL_SCANCODE_F5) savestate::request_save(slot);
+                if (sc == SDL_SCANCODE_F8) {
+                    if (savestate::slot_info(slot).exists) savestate::request_load(slot);
+                    else menu::notify("No state in slot " + std::to_string(slot));
+                }
+                if (sc == SDL_SCANCODE_F6 || sc == SDL_SCANCODE_F7) {
+                    const int n = savestate::kSlots;
+                    const int i = ((slot + n - 1) % n + (sc == SDL_SCANCODE_F7 ? 1 : n - 1)) % n;  // (1-9, 0 order)
+                    const int next = (i + 1) % n;
+                    savestate::set_last_slot(next);
+                    const savestate::SlotInfo si = savestate::slot_info(next);
+                    char when[64] = "empty";
+                    if (si.exists) strftime(when, sizeof when, "%d %b, %H:%M", localtime(&si.when));
+                    menu::notify("State slot " + std::to_string(next) + " (" + when + ")");
+                }
+            }
             if (ev.type == SDL_EVENT_KEY_DOWN && ev.key.scancode == SDL_SCANCODE_F12) {  // diagnostics into log.txt
                 LOG("[diag] F12: %llu cmdlists, %llu display transfers so far\n",
                     (unsigned long long)kernel::gx_stats.cmdlists, (unsigned long long)kernel::gx_stats.transfers);
@@ -1890,6 +1914,11 @@ void frontend_run() {
             {
                 std::lock_guard<std::mutex> lk(input_m);
                 input_now = {b, cx, cy, touch, tx, ty, sx, sy};
+            }
+            // a savestate asked for: done here, between the game's frames, once every guest thread waits
+            if (savestate::busy()) {
+                const std::string m = savestate::poll();
+                if (!m.empty()) menu::notify(m);
             }
             if (!paused) kernel::gsp_vblank();  // the game waits for VBlank, so it stops while the menu is open
             profile::update();

@@ -113,6 +113,8 @@ out empty folders, and Mario Kart 7 resets a save whose empty `replay_` folder i
 - **Esc** opens the in-game menu: saves and backups, cloud saves, clock, graphics, speed and volume.
 - **F2** cycles the screen layout (stacked, side by side, top only, …), **Tab** swaps the screens,
   **F3** cycles the internal resolution, **F11** toggles fullscreen.
+- **F5** saves a savestate to the current slot, **F8** loads it, **F6** / **F7** pick the slot (1–9, 0). The menu's
+  Savestates page shows the slots, with save, load and delete.
 - When a game opens the system keyboard, you type with your real keyboard.
 
 ## Features
@@ -120,6 +122,9 @@ out empty folders, and Mario Kart 7 resets a save whose empty `replay_` folder i
 - **Upscaled rendering** on Metal or Vulkan: internal resolution up to 4x (chosen automatically from the window
   size and GPU load), MSAA, anisotropic filtering and optional texture upscaling. Shaders are precompiled so the
   shader compiler stays out of gameplay.
+- **Savestates**: the whole game at one moment (mid-battle, mid-animation), in 10 slots, apart from the game's own
+  saves, which they never touch. Saving pauses the game for a few frames. A state loads in later builds of the app,
+  but not into another version of the game (an update changes its code). See `runtime/savestate.h`.
 - **Separate windows**: the top and bottom screens can each go on their own display.
 - **One-screen play**: games with a profile (`games/<title id>/profile.txt`) switch automatically to the screen
   that matters, show the hidden screen in a corner, and draw the bottom screen's information as an extra HUD.

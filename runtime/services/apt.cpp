@@ -501,6 +501,48 @@ struct AptService : Service {
             unimplemented(ipc);
         }
     }
+    void save_state(savestate::Writer &w) override {
+        w.obj(apt.lock);
+        w.obj(apt.notif);
+        w.obj(apt.param_ev);
+        w.pod((u32)apt.params.size());
+        for (auto &p : apt.params) {
+            w.pod(p.sender);
+            w.pod(p.dest);
+            w.pod(p.signal);
+            w.obj(p.object);
+            w.blob(p.buffer);
+        }
+        w.pod((u32)apt.notifications.size());
+        for (u32 n : apt.notifications) w.pod(n);
+        w.pod((u8)apt.initialized);
+        w.pod(apt.cpu_limit);
+        w.pod(apt.screencap);
+        w.obj(apt.font);
+        w.pod(apt.lib_applet);
+    }
+    void load_state(savestate::Reader &r) override {
+        if (auto o = r.obj_as<Mutex>()) apt.lock = o;
+        if (auto o = r.obj_as<Event>()) apt.notif = o;
+        if (auto o = r.obj_as<Event>()) apt.param_ev = o;
+        apt.params.clear();
+        for (u32 n = r.get<u32>(); n-- && r.ok();) {
+            Parameter p;
+            r.pod(p.sender);
+            r.pod(p.dest);
+            r.pod(p.signal);
+            p.object = r.obj();
+            p.buffer = r.blob();
+            apt.params.push_back(std::move(p));
+        }
+        apt.notifications.clear();
+        for (u32 n = r.get<u32>(); n-- && r.ok();) apt.notifications.push_back(r.get<u32>());
+        apt.initialized = r.get<u8>();
+        r.pod(apt.cpu_limit);
+        r.pod(apt.screencap);
+        apt.font = r.obj_as<SharedMem>();
+        r.pod(apt.lib_applet);
+    }
     void set_handles(IPC &ipc) {
         ipc.set(2, 1 << 26);  // copy 2 handles
         ipc.set(3, add_handle(apt.notif));

@@ -12,6 +12,11 @@
 
 #include "rt.h"
 
+namespace savestate {
+class Writer;
+class Reader;
+}  // namespace savestate
+
 using Handle = u32;
 
 namespace kernel {
@@ -90,6 +95,7 @@ struct Timer : WaitObject {
     bool signaled = false;
     s64 initial = 0, interval = 0;
     u64 generation = 0;
+    u64 next_fire = 0;  // (guest ns) when it fires next, 0: not set (a savestate sets it again)
     Type type() const override { return Type::Timer; }
     bool should_wait(Thread *) override { return !signaled; }
     void acquire(Thread *) override {
@@ -102,6 +108,10 @@ struct Timer : WaitObject {
 };
 
 enum class TStatus { Ready, Running, WaitSync, WaitSleep, WaitArb, Dormant, Dead };
+// Where a thread that is not running stopped, for savestates: what finishing its SVC takes when it runs again, or
+// None if it cannot be restarted from its CPU struct (it runs guest code for a host hook: rt_guest_call; or it waits
+// inside a service's handler, before the reply). Redo: held as it entered an SVC (state_hold), which it makes again.
+enum class Park : u8 { None, Start, Svc, WaitSync, WaitSyncN, Arb, ArbSignal, Redo };
 
 struct Thread : WaitObject {
     u32 id = 0;
@@ -121,6 +131,11 @@ struct Thread : WaitObject {
     u64 wait_gen = 0;
     u32 arb_addr = 0;
     Object *arb = nullptr;
+    Park park = Park::Start;
+    u64 deadline = 0;     // (guest ns) when its wait times out, 0: never
+    bool doomed = false;  // a savestate was loaded: the host thread ends as soon as it wakes
+    bool held = false;    // stopped by state_hold as it entered SVC redo_svc (ready, but not chosen meanwhile)
+    u32 redo_svc = 0;
     Type type() const override { return Type::Thread; }
     bool should_wait(Thread *) override { return status != TStatus::Dead; }
     void acquire(Thread *) override {}
@@ -189,6 +204,8 @@ void set_clock_speed(u32 percent);
 u64 system_tick();
 void add_timeout(u64 deadline_ns, std::function<void()> fn);  // (lock held) run fn (lock held) at deadline
 
+// (lock held, in a service's handler) sleeps once the reply is written: a savestate may restart the thread from there
+void sleep_after_reply(u64 ns, Lock &lk);
 std::shared_ptr<Event> make_event(ResetType rt, const char *name);
 void svc_dispatch(CPU *c, u32 imm);
 void dump_threads();
@@ -205,4 +222,27 @@ struct BootInfo {
 void start(const BootInfo &bi);
 
 extern u32 heap_size, linear_used;
+
+// ---- savestates (savestate.cpp; kernel lock held)
+// While on, a thread entering an SVC stops there (before doing it) until it is off: guest code comes to a stop soon
+// even in a game that never waits for everything at once.
+void state_hold(bool on);
+bool state_quiet(std::string *why);  // no guest code runs and every thread can be restarted (else why not)
+void state_memory(std::vector<std::pair<u32, u32>> &out);  // the guest memory in use: (address, size)
+void state_begin_save();
+void state_save_kernel(savestate::Writer &w);
+bool state_save_objects(savestate::Writer &w);  // (last: every object referenced so far; false: an unknown kind)
+void state_end();
+// loading: the objects' shells, then the services' table (service.cpp), then the objects' fields, the kernel, the
+// services' state; then state_load_finish starts the threads
+bool state_load_shells(savestate::Reader &r);
+bool state_load_fields(savestate::Reader &r);
+bool state_load_kernel(savestate::Reader &r);
+void state_load_finish();
+void state_stop_threads();  // (before loading) the guest threads' host threads end as they wake
+// service.cpp
+void state_save_services(savestate::Writer &w);       // each service's own state
+bool state_save_service_table(savestate::Writer &w);  // (after the objects) the services referenced
+bool state_load_service_table(savestate::Reader &r);
+bool state_load_services(savestate::Reader &r);
 }  // namespace kernel

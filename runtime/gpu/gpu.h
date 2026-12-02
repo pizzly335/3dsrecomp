@@ -8,6 +8,7 @@
 #include "gpu_iface.h"
 
 #include <functional>
+#include <vector>
 
 namespace gpu {
 void init();
@@ -41,6 +42,11 @@ void vblank();
 // start from the exact same state (command lists rely on registers set by earlier lists).
 bool save_state(const char *path);
 bool load_state(const char *path);
+// Savestates: the same in memory (load: false if it is not a state this build reads, and nothing changed), and
+// memory_replaced() after guest memory was put back as a whole (every texture and render target is read again)
+void save_state_to(std::vector<u8> &out);
+bool load_state_from(const u8 *p, size_t n);
+void memory_replaced();
 
 // High-resolution display (Metal backend, GPU_SCALE > 1). If the framebuffer at fb_paddr (`lines` rows of 240
 // pixels, `stride` bytes apart; 0: any) was last written by a display transfer from a GPU render target (and not
