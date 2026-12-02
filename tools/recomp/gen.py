@@ -849,13 +849,19 @@ class Emitter:
 
     def entry_points(self, key):
         """Where a function is entered besides its start ({address: entry index}, from 1): the code other functions
-        enter (Analyzer.hosted) and the return sites of its calls (to go on with a call chain whose host frames were
-        unwound)."""
+        enter (Analyzer.hosted), the return sites of its calls (to go on with a call chain whose host frames were
+        unwound), the instructions after its SVCs and the heads of its loops (a savestate restarts a thread that
+        stopped in an SVC or gave way at a loop's backward branch there: every local is in the CPU struct then, as
+        across a call; a loop head already takes the locals reloaded after rt_preempt)."""
         pts = self.points.get(key)
         if pts is None:
             insts = self.explore(key)
+            th = key & 1
             sites = {a + i.size for a, i in insts.items()
-                     if i.kind in (CALL, ICALL) and i.falls_through and (a + i.size) in insts}
+                     if i.kind in (CALL, ICALL, SVC) and i.falls_through and (a + i.size) in insts}
+            sites |= {i.target for a, i in insts.items()
+                      if i.kind == B and i.target <= a and i.target in insts and
+                      (i.target | th) not in self.dispatched and not self.an.external(i.target | th, key)}
             sites |= {h & ~1 for h in self.hosted_in.get(key, ())}
             pts = self.points[key] = {a: k for k, a in enumerate(sorted(sites), 1)}
         return pts
